@@ -170,8 +170,14 @@ static bool engine_method(Execution *e, u32 sub, u32 method, u32 value) {
                         dumped[dn++] = off;
                         u64 code = (u64)(reg[METHOD(0x1608)] & 255) << 32 | reg[METHOD(0x160c)];
                         u64 addr = code + off;
+                        u8 sph[80];
+                        if (e->memory(e->context, addr, sph, 80, false)) {
+                            fprintf(stderr,"[GPU-GEOM] shader 0x%x SPH:", off);
+                            for (unsigned b=0;b<80;++b) fprintf(stderr," %02x", sph[b]);
+                            fprintf(stderr,"\n");
+                        }
                         fprintf(stderr,"[GPU-GEOM] shader 0x%x SPH+instructions:\n", off);
-                        for (unsigned w=0; w<96; ++w) {
+                        for (unsigned w=0; w<1024; ++w) {
                             if ((w & 3)==0) continue;
                             u64 ins=0;
                             if (!e->memory(e->context, addr+80+w*8, (u8*)&ins, 8, false)) break;

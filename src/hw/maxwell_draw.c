@@ -432,12 +432,28 @@ static bool sample_texture(TextureSet *textures, u32 offset, float u, float v, u
     return true;
 }
 
+/* Geometry-shader execution context. The GS reads the input primitive's VS
+   outputs (ISBERD -> vertex index, ALD indexed by it), writes output-vertex
+   attributes (AST into attr[]), and emits vertices (OUT) forming a strip. */
+typedef struct { float pos[4]; u32 var[VARYING_COMPONENTS]; unsigned mask; bool cut_before; } GeoVertex;
+typedef struct {
+    const float (*in_pos)[4];                 /* [input_count][4] clip-space position */
+    const u32 (*in_var)[VARYING_COMPONENTS];  /* [input_count][varying] */
+    const unsigned *in_mask;                  /* [input_count] varying masks */
+    unsigned input_count;
+    u32 attr[256];                            /* current output vertex, indexed by byte-offset/4 */
+    unsigned written_mask;                    /* which varying components AST has written */
+    GeoVertex *out;
+    unsigned out_count, out_max;
+    bool cut_pending;
+} GeometryExec;
+
 /* The fragment output is R0-R3. Vertex output includes the first user varying. */
 static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex_index, u32 instance,
                            u32 output[4], u64 *unsupported, const MaxwellConstantBuffer *constants,
                            MaxwellMemory memory, void *context, ScreenVertex *vertex,
                            const FragmentInput *fragment, const u32 *reg, TextureSet *textures,
-                           bool *uniform_output, bool *discarded) {
+                           bool *uniform_output, bool *discarded, GeometryExec *geo) {
     u32 r[256] = {0};
     bool predicates[8] = { [7] = true };
     bool carry = false, varying_carry = false;
@@ -955,6 +971,72 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             }
             continue;
         }
+        /* General MOV32I (dst = imm32), including the condition-code variants
+           the earlier strict handler misses. Safe for every shader stage. */
+        if ((op & 0xfff0000000000000ULL) == 0x0100000000000000ULL) {
+            if (dst != 255) r[dst] = (u32)(op >> 20);
+            continue;
+        }
+        if (geo) {
+            u64 geo_op = op & 0xfff8000000000000ULL;
+            if (geo_op == 0xefd0000000000000ULL) { /* ISBERD: identity -> input vertex index */
+                unsigned srcA = (op >> 8) & 0xff;
+                if (dst != 255) r[dst] = srcA == 255 ? 0 : r[srcA];
+                continue;
+            }
+            if (geo_op == 0xefd8000000000000ULL) { /* ALD: load input-vertex attribute */
+                unsigned attribute = (op >> 20) & 0x3ff;
+                unsigned lanes = 1 + ((op >> 47) & 3);
+                unsigned vreg = (op >> 39) & 0xff;
+                unsigned vidx = vreg == 255 ? 0 : r[vreg];
+                if (vidx >= geo->input_count) vidx = geo->input_count - 1;
+                for (unsigned j = 0; j < lanes && dst+j < 255; ++j) {
+                    unsigned o = attribute + 4*j;
+                    u32 val = 0;
+                    if (o >= 0x70 && o < 0x80) val = float_bits(geo->in_pos[vidx][(o-0x70)/4]);
+                    else if (o >= VARYING_BASE && o < VARYING_BASE + VARYING_COMPONENTS*4) {
+                        unsigned c = (o - VARYING_BASE)/4;
+                        val = (geo->in_mask[vidx] & (1u << c)) ? geo->in_var[vidx][c] : 0;
+                    }
+                    r[dst+j] = val;
+                }
+                continue;
+            }
+            if (geo_op == 0xeff0000000000000ULL) { /* AST: store output-vertex attribute */
+                unsigned attribute = (op >> 20) & 0x3ff;
+                unsigned lanes = 1 + ((op >> 47) & 3);
+                unsigned src = op & 0xff;
+                for (unsigned j = 0; j < lanes; ++j) {
+                    unsigned o = attribute + 4*j;
+                    if (o/4 < 256) geo->attr[o/4] = r[src+j];
+                    if (o >= VARYING_BASE && o < VARYING_BASE + VARYING_COMPONENTS*4)
+                        geo->written_mask |= 1u << ((o - VARYING_BASE)/4);
+                }
+                continue;
+            }
+            if (geo_op == 0xfbe0000000000000ULL) { /* OUT.R: emit vertex / cut strip */
+                bool emit = (op >> 55) & 1, cut = (op >> 56) & 1;
+                if (emit && geo->out_count < geo->out_max) {
+                    unsigned n = geo->out_count++;
+                    for (unsigned c = 0; c < 4; ++c) geo->out[n].pos[c] = as_float(geo->attr[0x70/4 + c]);
+                    geo->out[n].mask = geo->written_mask;
+                    for (unsigned c = 0; c < VARYING_COMPONENTS; ++c) geo->out[n].var[c] = geo->attr[VARYING_BASE/4 + c];
+                    geo->out[n].cut_before = geo->cut_pending;
+                    geo->cut_pending = false;
+                }
+                if (cut) geo->cut_pending = true;
+                continue;
+            }
+            if ((op & 0xfff8000000000000ULL) == 0xf0c8000000000000ULL) { /* S2R: special register */
+                if (dst != 255) r[dst] = 0; /* InvocationId / primitive index = 0 (single invocation) */
+                continue;
+            }
+            if ((op & 0xff00000000000000ULL) == 0x5f00000000000000ULL) { /* VMAD: integer multiply-add (full-word) */
+                unsigned sa = (op >> 8) & 0xff, sb = (op >> 20) & 0xff, sc = (op >> 39) & 0xff;
+                if (dst != 255) r[dst] = r[sa]*r[sb] + r[sc];
+                continue;
+            }
+        }
         return false;
     }
     return false;
@@ -1384,7 +1466,7 @@ static void shade_rows(void *context, size_t job) {
                 shade_fragment(work->lowered,&input,output,&textures,work->reg,work->constants,
                                work->memory,work->context) :
                 execute_shader(&fragment,NULL,0,0,output,&work->faults[job],work->constants,work->memory,
-                               work->context,NULL,&input,work->reg,&textures,NULL,&discarded);
+                               work->context,NULL,&input,work->reg,&textures,NULL,&discarded,NULL);
             if (!shaded) {
                 work->failed[job] = true;
                 return;
@@ -1479,7 +1561,7 @@ static bool rasterize(ScreenVertex p[3], u32 width, u32 height, u32 pitch,
                     bool discarded = false;
                     bool shaded = lowered ? shade_fragment(lowered,&input,output,textures,reg,constants,memory,context)
                                           : execute_shader(fragment,NULL,0,0,output,shader_fault,constants,memory,context,
-                                                           NULL,&input,reg,textures,NULL,&discarded);
+                                                           NULL,&input,reg,textures,NULL,&discarded,NULL);
                     if (!shaded) return false;
                     if (discarded) continue;
                 } else {
@@ -1594,7 +1676,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
         if (!memory(context,vertex_base+(u64)vertex_index*stride+offset,(u8 *)input,attribute_bytes,false))
             return "unmapped vertex input";
         vertices[i] = (ScreenVertex){0};
-        if (!execute_shader(&vertex,input,vertex_index,instance,position,shader_fault,constants[vertex_group],memory,context,&vertices[i],NULL,reg,NULL,NULL,NULL))
+        if (!execute_shader(&vertex,input,vertex_index,instance,position,shader_fault,constants[vertex_group],memory,context,&vertices[i],NULL,reg,NULL,NULL,NULL,NULL))
             return "unsupported vertex shader instruction or unbound constant buffer";
         float x = as_float(position[0]), y = as_float(position[1]);
         float z = as_float(position[2]), w = as_float(position[3]);
@@ -1628,6 +1710,65 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
             vertices[i] = to_screen(&clip_vertices[i],viewport);
         }
     }
+    /* Geometry-shader stage: run the GS once per input triangle (ISBERD/ALD read
+       the input vertices, AST/OUT emit a triangle strip), then replace the vertex
+       set with the amplified triangle list for the normal clip+raster path. */
+    if (reg[METHOD(0x2100)] & 1) {
+        Shader gs;
+        if (!load_shader(&gs,memory,context,code+reg[METHOD(0x2104)]))
+            return "unreadable or long geometry shader";
+        const unsigned in_per = 3; /* triangle input primitive */
+        if (count % in_per) return NULL;
+        enum { GS_MAX_OUT = 128 };
+        ClipVertex *emit = malloc((size_t)3072*sizeof(ClipVertex));
+        if (!emit) return NULL;
+        unsigned emit_n = 0;
+        for (unsigned p = 0; p*in_per < count && emit_n+3 <= 3072; ++p) {
+            if (invalid[p]) continue;
+            float ip[3][4]; u32 iv[3][VARYING_COMPONENTS]; unsigned im[3];
+            for (unsigned v = 0; v < in_per; ++v) {
+                const ClipVertex *cv = &clip_vertices[p*in_per+v];
+                for (unsigned c = 0; c < 4; ++c) ip[v][c] = cv->coord[c];
+                for (unsigned c = 0; c < VARYING_COMPONENTS; ++c) iv[v][c] = cv->vertex.varying[c];
+                im[v] = cv->vertex.varying_mask;
+            }
+            GeoVertex ov[GS_MAX_OUT];
+            GeometryExec geo = {.in_pos = ip, .in_var = iv, .in_mask = im, .input_count = in_per,
+                                .out = ov, .out_max = GS_MAX_OUT};
+            u32 dummy[4]; TextureSet gstex = {0}; u64 gfault = 0;
+            if (!execute_shader(&gs,NULL,0,0,dummy,&gfault,constants[3],memory,context,NULL,NULL,reg,&gstex,NULL,NULL,&geo)) {
+                *shader_fault = gfault; free(emit);
+                return "unsupported geometry shader instruction";
+            }
+            unsigned strip_start = 0;
+            for (unsigned k = 0; k < geo.out_count; ++k) {
+                if (geo.out[k].cut_before) strip_start = k;
+                unsigned within = k - strip_start;
+                if (within < 2 || emit_n+3 > 3072) continue;
+                unsigned tri[3] = {k-2,k-1,k};
+                if (within & 1) { unsigned t = tri[0]; tri[0] = tri[1]; tri[1] = t; }
+                for (unsigned t = 0; t < 3; ++t) {
+                    ClipVertex cvtx = {0};
+                    for (unsigned c = 0; c < 4; ++c) cvtx.coord[c] = geo.out[tri[t]].pos[c];
+                    cvtx.vertex.varying_mask = geo.out[tri[t]].mask;
+                    for (unsigned c = 0; c < VARYING_COMPONENTS; ++c) cvtx.vertex.varying[c] = geo.out[tri[t]].var[c];
+                    emit[emit_n++] = cvtx;
+                }
+            }
+        }
+        /* Rewrite the working vertex set to the GS output (all re-clipped). */
+        count = emit_n - emit_n % 3;
+        for (unsigned i = 0; i < count; ++i) {
+            clip_vertices[i] = emit[i];
+            vertices[i] = emit[i].vertex;
+        }
+        free(emit);
+        memset(needs_clip,0,sizeof(needs_clip));
+        memset(invalid,0,sizeof(invalid));
+        for (unsigned t = 0; t < count/3; ++t) needs_clip[t] = true;
+        any_clipped = true;
+        if (!count) return NULL;
+    }
     const ScreenVertex *first_triangle = vertices;
     if (needs_clip[0] || invalid[0]) {
         first_triangle = NULL;
@@ -1649,7 +1790,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
     u32 output[4];
     TextureSet textures = {0};
     bool uniform_output, discarded = false;
-    if (!execute_shader(&fragment,NULL,0,0,output,shader_fault,constants[fragment_group],memory,context,NULL,&input,reg,&textures,&uniform_output,&discarded)) {
+    if (!execute_shader(&fragment,NULL,0,0,output,shader_fault,constants[fragment_group],memory,context,NULL,&input,reg,&textures,&uniform_output,&discarded,NULL)) {
         if (getenv("SWITCHOS_TRACE_SHADERS")) {
             trace_texture(*shader_fault,reg,constants[fragment_group],memory,context);
             fprintf(stderr,"[GPU] blend registers %x %x %x %x %x %x %x %x\n",

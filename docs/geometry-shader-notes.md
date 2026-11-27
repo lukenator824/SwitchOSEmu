@@ -37,21 +37,24 @@ existing ALD=0xEFD8 / AST=0xEFF0 handling in [maxwell_draw.c](../src/hw/maxwell_
 GS `ALD` reads the vertex index from a register (`Rv`); a known bug in other
 implementations is reading the wrong register so every vertex resolves to vertex 0.
 
-## Key finding: these are PASS-THROUGH geometry shaders
-Decoding all 72 instructions of `0x50e30`/`0x55e30` with the encodings above shows:
-~16 `ALD` (input attribute loads) + heavy float math (`FFMA`/`MUFU`/`FADD`/`IMAD`),
-but **zero `AST` output stores** and **zero `OUT` emits** (the OUT encodings are
-`0xFBE0`/`0xEBE0`/`0xF6E0`; none appear). Instead each shader has one `0xf0c8` control
-op and three `0x5f04` ops. This signature matches `NV_geometry_shader_passthrough`:
-the GS modifies vertex attributes in place and the primitive is forwarded implicitly,
-rather than calling EmitVertex. **`0x5f04` and `0xf0c8` are the still-undecoded
-pass-through/forwarding control ops** — their *semantics* (not just encoding) are the
-remaining blocker. Naively running the draw's VS+FS without applying the GS math
-(`SWITCHOS_RENDER_GEOM=1`) blanks the UI, so the GS math IS needed.
+## These are real emitting geometry shaders (amplification)
+`0x50e30` = 231 instructions, `0x55e30` = 195 (an earlier dump truncated at 96 words,
+hiding the tail). The full disassembly contains **156 `AST` output stores and 16 `OUT`
+emits** — so these DO emit. Per invocation: read 3 input vertices (`ISBERD` → vertex
+index, then `ALD` indexed by it), heavy float + integer math (`FFMA`/`MUFU`/`VMAD`/
+`IMAD`), `AST` writes to the output vertex, `OUT.R` (0xFBE0) emits / cuts. SPH byte 15 =
+`0x07` → output topology = **TriangleStrip**. So each 3-vertex input primitive is
+amplified into a triangle strip (a rounded/inset border — the selection cursor).
 
-Next authoritative source needed: envytools `gm107` instruction *semantics* for ISBERD
-and the pass-through control ops, or yuzu/Ryujinx's `InstEmit.Isberd`/`InstEmit.Out`
-emitter bodies (not just the encoding table).
+Decoded control/math ops (verbatim Ryujinx semantics):
+- `ISBERD` (0xEFD0): identity copy of SrcA→Dest; yields the vertex index (PrimitiveIndex
+  hardcoded 0). Consumed by `ALD` as the per-vertex index.
+- `ALD` (0xEFD8): input-vertex attribute load; vertex index = register `SrcB=(op>>39)&255`,
+  attribute offset = `(op>>20)&0x3ff` (0x70=position, 0x80+=user varyings), `AlSize=(op>>47)&3`.
+- `AST` (0xEFF0): output-vertex attribute store; source reg = `(op&0xff)`, same offset field.
+- `OUT.R` (0xFBE0): `OutType.Emit`→EmitVertex, `OutType.Cut`→EndPrimitive (flags in operand).
+- `S2R` (0xF0C8): special register (InvocationId etc.) — return 0 for our single invocation.
+- `VMAD` (0x5F04): integer sub-word multiply-add (`src = Extend(reg, VectorSelect)`).
 
 ## Remaining work to render the cursor
 1. Parse the GS output topology + max-output-vertex count from the 80-byte SPH
