@@ -1,0 +1,28 @@
+# Build artifacts
+/build/
+*.o
+*.a
+
+# ──────────────────────────────────────────────────────────────────────────
+# Copyrighted Nintendo firmware, console keys, and anything extracted from
+# them. NONE of this may ever be committed (legal + secret material).
+# ──────────────────────────────────────────────────────────────────────────
+/SwitchFirmware/
+/firmware/
+/extracted/
+*.keys
+prod.keys
+clean_prod.keys
+*.nca
+*.bfttf
+*.bntx
+*.romfs
+*.kip
+*.kip1
+*.pk11
+*.pk21
+*.bin
+boot_logo*.bmp
+
+# OS / editor noise
+.DS_Store
