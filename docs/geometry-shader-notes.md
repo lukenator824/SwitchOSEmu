@@ -37,6 +37,22 @@ existing ALD=0xEFD8 / AST=0xEFF0 handling in [maxwell_draw.c](../src/hw/maxwell_
 GS `ALD` reads the vertex index from a register (`Rv`); a known bug in other
 implementations is reading the wrong register so every vertex resolves to vertex 0.
 
+## Key finding: these are PASS-THROUGH geometry shaders
+Decoding all 72 instructions of `0x50e30`/`0x55e30` with the encodings above shows:
+~16 `ALD` (input attribute loads) + heavy float math (`FFMA`/`MUFU`/`FADD`/`IMAD`),
+but **zero `AST` output stores** and **zero `OUT` emits** (the OUT encodings are
+`0xFBE0`/`0xEBE0`/`0xF6E0`; none appear). Instead each shader has one `0xf0c8` control
+op and three `0x5f04` ops. This signature matches `NV_geometry_shader_passthrough`:
+the GS modifies vertex attributes in place and the primitive is forwarded implicitly,
+rather than calling EmitVertex. **`0x5f04` and `0xf0c8` are the still-undecoded
+pass-through/forwarding control ops** — their *semantics* (not just encoding) are the
+remaining blocker. Naively running the draw's VS+FS without applying the GS math
+(`SWITCHOS_RENDER_GEOM=1`) blanks the UI, so the GS math IS needed.
+
+Next authoritative source needed: envytools `gm107` instruction *semantics* for ISBERD
+and the pass-through control ops, or yuzu/Ryujinx's `InstEmit.Isberd`/`InstEmit.Out`
+emitter bodies (not just the encoding table).
+
 ## Remaining work to render the cursor
 1. Parse the GS output topology + max-output-vertex count from the 80-byte SPH
    (`load_shader` currently skips the SPH).
