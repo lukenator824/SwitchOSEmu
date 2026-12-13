@@ -3,6 +3,7 @@
 #include "memory.h"
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 
 int main(void) {
     mem_init(&g_bus);
@@ -140,5 +141,71 @@ int main(void) {
     cpu.x[2] = 10;
     cpu_step_instruction(&cpu,stxrh);
     if (cpu.x[3] != 1 || mem_read16(&g_bus,0x2000) != 9) return 31;
+    /* Starter truncates UI positions in SIMD registers and converts them back to float. */
+    const float positions[] = {-2.75f, 3.25f, -0x1p31f, 0x1p31f, NAN, -INFINITY};
+    const s32 integers[] = {-2, 3, INT32_MIN, INT32_MAX, 0, INT32_MIN};
+    const u32 exception_flags[] = {16, 16, 0, 1, 1, 1};
+    for (unsigned i = 0; i < sizeof(positions)/sizeof(positions[0]); ++i) {
+        u32 expected_lanes[] = {(u32)integers[i], 0, 0, 0};
+        memset(cpu.v[0], 0xff, 16);
+        memcpy(cpu.v[8], &positions[i], 4);
+        cpu.fpsr = 0;
+        cpu_step_instruction(&cpu,0x5ea1b900); /* FCVTZS S0,S8 */
+        if (memcmp(cpu.v[0],expected_lanes,16) || cpu.fpsr != exception_flags[i]) return 32;
+        cpu_step_instruction(&cpu,0x5e21d800); /* SCVTF S0,S0 */
+        float converted;
+        memcpy(&converted,cpu.v[0],4);
+        if (converted != (float)integers[i]) return 33;
+    }
+    const float coordinate = 1.25f;
+    memcpy(cpu.v[0],&coordinate,sizeof(coordinate));
+    cpu.fpsr = 0;
+    cpu_step_instruction(&cpu,0x1e18c408); /* FCVTZS W8,S0,#15 */
+    if (cpu.x[8] != 40960 || cpu.fpsr) return 37;
+    cpu_step_instruction(&cpu,0x1e18c008); /* FCVTZS W8,S0,#16 */
+    if (cpu.x[8] != 81920 || cpu.fpsr) return 38;
+
+    /* LD1 preserves all unselected lanes, including the upper half for index 1. */
+    u32 expected_lanes[] = {3,5,7,9};
+    memcpy(cpu.v[1],expected_lanes,16);
+    cpu.x[8] = 0x2ffe; /* Unaligned word crossing a page boundary. */
+    mem_write32(&g_bus,0x2ffe,0x12345678);
+    cpu_step_instruction(&cpu,0x0d409101); /* LD1 {V1.S}[1],[X8] */
+    expected_lanes[1] = 0x12345678;
+    if (memcmp(cpu.v[1],expected_lanes,16) || cpu.x[8] != 0x2ffe) return 34;
+    cpu_step_instruction(&cpu,0x4ddf9101); /* LD1 {V1.S}[3],[X8],#4 */
+    expected_lanes[3] = 0x12345678;
+    if (memcmp(cpu.v[1],expected_lanes,16) || cpu.x[8] != 0x3002) return 35;
+    mem_write32(&g_bus,0x3002,0xabcdef01);
+    cpu.x[9] = 16;
+    cpu_step_instruction(&cpu,0x4dc99101); /* LD1 {V1.S}[3],[X8],X9 */
+    expected_lanes[3] = 0xabcdef01;
+    if (memcmp(cpu.v[1],expected_lanes,16) || cpu.x[8] != 0x3012) return 36;
+
+    /* The JPEG decoder saves registers in groups and stores individual pixels. */
+    const s16 jpeg_lhs[] = {2,-3,4,-5}, jpeg_rhs[] = {1,2,3,4};
+    memcpy(cpu.v[8],jpeg_lhs,sizeof(jpeg_lhs));
+    memcpy(cpu.v[9],jpeg_rhs,sizeof(jpeg_rhs));
+    cpu.x[9] = cpu.x[10] = 0x2ff0;
+    memset(cpu.v[0],0xff,16);
+    cpu_step_instruction(&cpu,0x0c9f2128); /* ST1 four D registers */
+    cpu_step_instruction(&cpu,0x0cdf2140); /* LD1 four D registers */
+    cpu_step_instruction(&cpu,0x0d9f1541); /* ST1 {V1.B}[5],[X10],#1 */
+    const u8 zero_high[8] = {0};
+    if (cpu.x[9] != 0x3010 || cpu.x[10] != 0x3011 || mem_read8(&g_bus,0x3010) != cpu.v[1][5] ||
+        memcmp(cpu.v[0],jpeg_lhs,8) || memcmp(cpu.v[1],jpeg_rhs,8) ||
+        memcmp(cpu.v[0]+8,zero_high,8)) return 39;
+    cpu_step_instruction(&cpu,0x0e619c04); /* MUL V4.4H,V0.4H,V1.4H */
+    cpu_step_instruction(&cpu,0x0f71a086); /* SMULL V6.4S,V4.4H,V1.H[3] */
+    cpu_step_instruction(&cpu,0x0f612006); /* SMLAL V6.4S,V0.4H,V1.H[2] */
+    cpu_step_instruction(&cpu,0x4f3e24c7); /* SRSHR V7.4S,V6.4S,#2 */
+    cpu_step_instruction(&cpu,0x0f1e8cc5); /* RSHRN V5.4H,V6.4S,#2 */
+    cpu_step_instruction(&cpu,0x0e452884); /* TRN1 V4.4H,V4.4H,V5.4H */
+    cpu_step_instruction(&cpu,0x2e2128a5); /* SQXTUN V5.8B,V5.8H */
+    const s32 jpeg_rounded[] = {4,-8,15,-24};
+    const s16 jpeg_transposed[] = {2,4,12,15};
+    const u8 jpeg_clamped[] = {4,0,15,0};
+    if (memcmp(cpu.v[7],jpeg_rounded,16) || memcmp(cpu.v[4],jpeg_transposed,8) ||
+        memcmp(cpu.v[5],jpeg_clamped,4)) return 40;
     return 0;
 }

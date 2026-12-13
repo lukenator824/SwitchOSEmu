@@ -1,3 +1,4 @@
+#include "metal_gpu.h"
 #include "types.h"
 #include "arm64.h"
 #include "memory.h"
@@ -9,7 +10,9 @@
 #include "bntx.h"
 #include "program.h"
 #include "loader_probe.h"
+#include "setup_state.h"
 #include <stdio.h>
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -79,15 +82,15 @@ static void save_bmp(const char *path, const u8 *pixels_rgba, int w, int h) {
     printf("[EMU] Saved %s\n", path);
 }
 
-/* Execute one instruction on `cpu`, applying the SMC/WFE/cache/spin intercepts.
-   Returns true if the core hit WFE/WFI and should yield to the other cores. */
-static bool step_one(Arm64Cpu *cpu, Arm64Cpu cores[TEGRA_CORE_COUNT], HorizonState *horizon, LoaderProbe *probe) {
+/* WFE yields the quantum. WFI can park the core until its next interrupt. */
+enum StepResult { STEP_RUN, STEP_YIELD, STEP_WAIT_IRQ };
+static enum StepResult step_one(Arm64Cpu *cpu, Arm64Cpu cores[TEGRA_CORE_COUNT], HorizonState *horizon, LoaderProbe *probe) {
     if (!(cpu->pstate & 0x80) && tegra_irq_pending()) {
         cpu_take_irq(cpu);
     }
-    if (loader_probe_step(probe, cpu)) return false;
     u64 phys_pc = mmu_translate(cpu, cpu->pc);
     u32 insn = mem_read32_fast(&g_bus, phys_pc);
+    if (loader_probe_step(probe, cpu, insn)) return STEP_RUN;
 
     /* Count guest system calls. The CPU dispatches them to Horizon's vector. */
     if ((insn & 0xFFE0001F) == 0xD4000001) {
@@ -177,14 +180,14 @@ static bool step_one(Arm64Cpu *cpu, Arm64Cpu cores[TEGRA_CORE_COUNT], HorizonSta
         }
         cpu->pc += 4;
         cpu->cycle_count++;
-        return false;
+        return STEP_RUN;
     }
 
     /* WFE/WFI - yield to the other cores (they may post the event we await) */
     if (insn == 0xD503205F || insn == 0xD503207F) {
         cpu->pc += 4;
         cpu->cycle_count++;
-        return true;
+        return insn == 0xD503207F ? STEP_WAIT_IRQ : STEP_YIELD;
     }
 
     /* Stop on a branch-to-self so the guest assertion remains visible. */
@@ -202,7 +205,7 @@ static bool step_one(Arm64Cpu *cpu, Arm64Cpu cores[TEGRA_CORE_COUNT], HorizonSta
                        mem_read32(&g_bus, mmu_translate(cpu, a)), a==cpu->pc?" <==":"");
         }
         cpu->halted = true;
-        return false;
+        return STEP_RUN;
     }
 
     /* Detect tight cache maintenance loops and skip them */
@@ -220,7 +223,7 @@ static bool step_one(Arm64Cpu *cpu, Arm64Cpu cores[TEGRA_CORE_COUNT], HorizonSta
                     if (si == 0xD65F03C0) {
                         cpu->pc = scan_pc;
                         cpu->cycle_count += 1000;
-                        return false;
+                        return STEP_RUN;
                     }
                 }
             }
@@ -228,7 +231,7 @@ static bool step_one(Arm64Cpu *cpu, Arm64Cpu cores[TEGRA_CORE_COUNT], HorizonSta
     }
 
     cpu_step_instruction(cpu, insn);
-    return false;
+    return STEP_RUN;
 }
 
 static bool render_kernel_boot(Arm64Cpu *cpu, HorizonState *horizon, LoaderProbe *probe, bool headless) {
@@ -276,33 +279,47 @@ static bool render_kernel_boot(Arm64Cpu *cpu, HorizonState *horizon, LoaderProbe
     }
     (void)cpu;  /* the single cpu from main is superseded by the core array */
 
-    printf("[KERNEL] 4 cores reset: PC=0x%llx; round-robin execution (max 5B cycles)...\n\n",
-           (unsigned long long)cores[0].pc);
+    bool interactive_launch = !headless && probe->launch_process;
+    printf("[KERNEL] 4 cores reset: PC=0x%llx; round-robin execution (%s)\n\n",
+           (unsigned long long)cores[0].pc, interactive_launch ? "interactive" : "max 5B cycles");
 
     const u64 MAX_CYCLES = 5000000000ULL;
     const int QUANTUM = 2000;   /* instructions per core before switching */
-    u64 total = 0;
+    u64 total = 0, timer_ticks = 0;
+    bool waiting[TEGRA_CORE_COUNT] = {false};
     u64 next_progress = 50000000ULL;
-    u32 next_events = headless ? 0 : SDL_GetTicks() + 16;
+    u32 next_events = headless ? 0 : SDL_GetTicks() + 2;
 
-    while (total < MAX_CYCLES) {
+    while (interactive_launch || total < MAX_CYCLES) {
+        if (probe->setup_end_requested && setup_state_is_complete(probe)) return true;
         if (!headless && (s32)(SDL_GetTicks() - next_events) >= 0) {
-            next_events = SDL_GetTicks() + 16;
-            if (!display_poll_events()) return false;
+            next_events = SDL_GetTicks() + 2;
+            if (!display_poll_events(&probe->hid_input_pending)) return false;
         }
-        bool any_active = false;
+        bool any_active = false, all_wait_irq = true;
+        u64 next_irq = UINT64_MAX;
         for (u32 c = 0; c < TEGRA_CORE_COUNT; c++) {
             Arm64Cpu *cc = &cores[c];
             if (cc->halted || !cc->active) continue;
             any_active = true;
             tegra_select_core(c);
-            for (int q = 0; q < QUANTUM; q++) {
-                cc->system_counter = total;
+            if (waiting[c]) {
+                cc->system_counter = timer_ticks;
                 tegra_set_timer_irq(cpu_physical_timer_pending(cc));
-                static u64 rb[48]; static int ri=0; static int dumped=0;
-                if (cc->core_id==0) rb[(ri++)&47]=cc->pc;
+                if (!tegra_irq_pending()) {
+                    if ((cc->cntp_ctl & 3) == 1 && cc->cntp_cval < next_irq)
+                        next_irq = cc->cntp_cval;
+                    continue;
+                }
+                waiting[c] = false;
+            }
+            enum StepResult step = STEP_RUN;
+            for (int q = 0; q < QUANTUM; q++) {
+                cc->system_counter = timer_ticks;
+                tegra_set_timer_irq(cpu_physical_timer_pending(cc));
+                static bool dumped;
                 u64 pre = cc->pc;
-                bool yield = step_one(cc, cores, horizon, probe);
+                step = step_one(cc, cores, horizon, probe);
                 if (cc->core_id==0 && cc->pc < 0x1000 && pre >= 0x1000 && !dumped) {
                     dumped=1;
                     printf("[DERAIL] to 0x%llx from 0x%llx X0=0x%llx X1=0x%llx X8=0x%llx X9=0x%llx X16=0x%llx X17=0x%llx\n",
@@ -315,7 +332,28 @@ static bool render_kernel_boot(Arm64Cpu *cpu, HorizonState *horizon, LoaderProbe
                                mem_read32(&g_bus,mmu_translate(cc,a)));
                 }
                 total++;
-                if (yield || cc->halted) break;
+                timer_ticks++;
+                if (step != STEP_RUN || cc->halted) break;
+            }
+            waiting[c] = step == STEP_WAIT_IRQ;
+            if (!waiting[c] || tegra_irq_pending()) all_wait_irq = false;
+            if ((cc->cntp_ctl & 3) == 1 && cc->cntp_cval < next_irq)
+                next_irq = cc->cntp_cval;
+        }
+        /* WFI on every live core leaves only interrupt sources runnable. */
+        if (any_active && all_wait_irq) {
+            /* Another core may have sent an SGI after its peer yielded. */
+            for (u32 c = 0; c < TEGRA_CORE_COUNT; ++c) {
+                if (!waiting[c]) continue;
+                tegra_select_core(c);
+                tegra_set_timer_irq((cores[c].cntp_ctl & 3) == 1 && timer_ticks >= cores[c].cntp_cval);
+                if (tegra_irq_pending()) all_wait_irq = false;
+            }
+            if (all_wait_irq) {
+                if (next_irq != UINT64_MAX && next_irq > timer_ticks)
+                    timer_ticks = next_irq;
+                else
+                    memset(waiting,0,sizeof(waiting)); /* WFI permits a spurious wakeup. */
             }
         }
         if (total >= next_progress) {
@@ -335,6 +373,47 @@ static bool render_kernel_boot(Arm64Cpu *cpu, HorizonState *horizon, LoaderProbe
            (unsigned long long)total,
            (unsigned long long)horizon->svc_count);
     return true;
+}
+
+/* Firmware setup and Home are separate guest applications. Boot a clean kernel
+   for Home so Starter's guest handles, threads, and HLE sessions cannot leak. */
+static char *sibling_path(const char *exefs, const char *name) {
+    size_t end=strlen(exefs);
+    while (end && exefs[end-1]=='/') end--;
+    while (end && exefs[end-1]!='/') end--;
+    size_t n=strlen(name)+1;
+    char *path=malloc(end+n);
+    if (path) { memcpy(path,exefs,end); memcpy(path+end,name,n); }
+    return path;
+}
+
+static bool home_available(const char *exefs, const char *romfs) {
+    if (!exefs || !romfs || access(romfs,R_OK)) return false;
+    ProgramImage image={0};
+    bool valid=program_load_exefs(&image,exefs)==0 && image.title_id==HOME_MENU_TITLE_ID;
+    program_free(&image);
+    return valid;
+}
+
+static int boot_home(int argc, char **argv, const char *exefs, const char *romfs, bool headless) {
+    char **args=calloc((size_t)argc+3,sizeof(*args));
+    if (!args) return 1;
+    memcpy(args,argv,(size_t)argc*sizeof(*args));
+    bool has_romfs=false;
+    for (int i=1;i+1<argc;i++) {
+        if (!strcmp(args[i],"--launch-exefs")) args[++i]=(char *)exefs;
+        else if (!strcmp(args[i],"--romfs")) { args[++i]=(char *)romfs; has_romfs=true; }
+    }
+    if (!has_romfs) { args[argc++]="--romfs"; args[argc++]=(char *)romfs; }
+    if (!headless) {
+        setenv("SWITCHOS_ATTACH_JOYCONS",display_controller_attached() ? "1" : "0",1);
+        display_shutdown();
+    }
+    printf("[SETUP] Starting Home Menu from %s\n",exefs);
+    execvp(args[0],args);
+    fprintf(stderr,"[SETUP] Home Menu launch failed: %s\n",strerror(errno));
+    free(args);
+    return 1;
 }
 
 int main(int argc, char *argv[]) {
@@ -455,6 +534,9 @@ int main(int argc, char *argv[]) {
         printf("[INIT] Headless mode - skipping display\n");
     }
 
+    /* Mac GPU does the per-pixel work; SWITCHOS_NO_METAL=1 keeps the CPU rasterizer. */
+    metal_gpu_init();
+
     /* Load real firmware */
     printf("\n[INIT] Loading Switch firmware...\n");
     HorizonState horizon;
@@ -487,9 +569,35 @@ int main(int argc, char *argv[]) {
     /* Let fsp-srv open other firmware archives by DataId (cmd 202). */
     if (probe_loader && firmware_dir && horizon.content.count)
         loader_probe_set_content(&probe, &horizon.content, key_path, hactool_path);
-    /* Attempt kernel execution */
+    char *state_path=launch_exefs ? setup_state_path() : NULL;
+    bool starter=launch_exefs && probe.program.title_id==STARTER_TITLE_ID;
+    char *home_exefs=starter ? sibling_path(probe_create,"qlaunch_exefs") : NULL;
+    char *home_romfs=starter ? sibling_path(probe_create,"qlaunch.romfs") : NULL;
+    bool have_home=starter && home_available(home_exefs,home_romfs);
+    if ((have_home || (launch_exefs && probe.program.title_id==HOME_MENU_TITLE_ID)) &&
+        setup_state_load(state_path,&probe)) {
+        printf("[SETUP] Restored completed Setup from %s\n",state_path);
+        if (have_home)
+            return boot_home(argc,argv,home_exefs,home_romfs,headless);
+    }
+
     bool window_open = render_kernel_boot(&cpu, &horizon, &probe, headless);
+    bool finished=setup_state_is_complete(&probe);
+    if (finished && !setup_state_save(state_path,&probe)) {
+        fprintf(stderr,"[SETUP] Could not save completed Setup to %s\n",state_path ? state_path : "(no state path)");
+        loader_probe_free(&probe);
+        if (!headless) display_shutdown();
+        content_index_free(&horizon.content);
+        free(home_exefs); free(home_romfs); free(state_path);
+        return 1;
+    }
     loader_probe_free(&probe);
+    if (finished) {
+        printf("[SETUP] Saved completed Setup to %s\n",state_path);
+        if (have_home) return boot_home(argc,argv,home_exefs,home_romfs,headless);
+        fprintf(stderr,"[SETUP] Extracted Home Menu ExeFS or RomFS is missing beside Starter\n");
+    }
+    free(home_exefs); free(home_romfs); free(state_path);
 
     if (!window_open) {
         display_shutdown();
@@ -536,7 +644,7 @@ int main(int argc, char *argv[]) {
         printf("\n[EMU] Entering display loop (press ESC to quit)...\n");
         bool running = true;
         while (running) {
-            running = display_poll_events();
+            running = display_poll_events(NULL);
             display_update(fb, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
             SDL_Delay(16);
         }

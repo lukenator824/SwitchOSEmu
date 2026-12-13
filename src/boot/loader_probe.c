@@ -1,7 +1,12 @@
+#include "metal_gpu.h"
 #include "loader_probe.h"
+#include "setup_applets.h"
+#include "setup_eula.h"
 #include "memory.h"
 #include "gpu_mapping.h"
 #include "shared_font.h"
+#include "setup_timezone.h"
+#include "setup_state.h"
 #include "display.h"
 #include "surface.h"
 #include "tegra_x1.h"
@@ -22,6 +27,12 @@ static struct {
     u64 start, gpu, convert, present;
     unsigned frames;
 } frame_profile;
+
+enum {
+    HOME_HEAP_SETUP_OFFSET = 0x5b7d68,
+    HOME_HEAP_CAPACITY = 64 * 1024 * 1024,
+    APPLET_MESSAGE_HOME_PRESSED = 20
+};
 
 static bool trace_ipc_calls(void) {
     static int enabled = -1;
@@ -60,6 +71,10 @@ static void frame_profile_finish(u64 begin, u64 before_present) {
 
 int loader_probe_init(LoaderProbe *probe, const char *pk2_dir, const char *exefs, const char *romfs, const char *system_version, const char *font_path, const char *extended_font_path, bool launch) {
     memset(probe, 0, sizeof(*probe));
+    probe->region_code = 1; /* Americas */
+    probe->language_code = 0x53552d6e65ULL; /* en-US */
+    probe->sleep_settings[1] = 3;
+    memcpy(probe->device_nickname,"Switch",sizeof("Switch"));
     probe->speaker_volume_bits = 0x3f800000u;
     probe->brightness = probe->applied_brightness = 0x3f000000u;
     probe->backlight_on = true;
@@ -311,6 +326,20 @@ static bool prepare_create(LoaderProbe *probe, Arm64Cpu *cpu) {
     }
     if (!code_end || code_end > ((u64)UINT32_MAX << 12)) return false;
     probe->code_size = (code_end + 0xfff) & ~0xfffULL;
+    /* The standalone 22.5.0 HOME Menu exhausts its static arena when it
+       initializes the resident scene. Reserve writable process pages for
+       a larger arena and identify the firmware's initializer by its code. */
+    static const u8 home_heap_setup[] = {
+        0x09,0xf1,0x47,0xf9, 0x0a,0x00,0x88,0x52, 0x2a,0x5f,0xa0,0x72,
+        0xa9,0xab,0x3c,0xa9, 0x29,0x01,0x0a,0x8b
+    };
+    const u32 signature_offset = HOME_HEAP_SETUP_OFFSET - 12;
+    if (p->title_id == HOME_MENU_TITLE_ID && !p->segments[0].offset &&
+        p->segments[0].size >= signature_offset + sizeof(home_heap_setup) &&
+        !memcmp(p->segments[0].data + signature_offset,home_heap_setup,sizeof(home_heap_setup))) {
+        probe->home_heap_base = 0x8000000 + probe->code_size;
+        probe->code_size += HOME_HEAP_CAPACITY;
+    }
     put32(data + 0x20, (u32)(probe->code_size >> 12));
     /* Address-space/64-bit flags follow NPDM; pool comes from ACID. */
     put32(data + 0x24, (p->mmu_flags & 7) | ((p->acid_flags & 12) << 5));
@@ -360,13 +389,61 @@ static bool guest_copy(Arm64Cpu *cpu, u64 addr, u8 *data, size_t size, bool writ
     return true;
 }
 
+/* TouchScreenLifo follows the 0x400-byte DebugPad region in HID memory. */
+static bool update_touch_input(LoaderProbe *probe, Arm64Cpu *cpu) {
+    const u64 base = probe->hid_shared_addr + 0x400;
+    u64 sample = ++probe->touch_sample, tail = sample % 17;
+    u8 header[32] = {0}, entry[0x298] = {0};
+    u32 x, y, attributes;
+    put64(entry,sample*2);
+    put64(entry+8,sample);
+    if (display_touch_input(probe->touch_width,probe->touch_height,&x,&y,&attributes)) {
+        put32(entry+16,1);
+        u8 *finger = entry+24;
+        put64(finger,attributes == 1 ? 0 : cpu->system_counter-probe->touch_last_tick);
+        put32(finger+8,attributes);
+        put32(finger+16,x);
+        put32(finger+20,y);
+        put32(finger+24,8);
+        put32(finger+28,8);
+        probe->touch_last_tick = cpu->system_counter;
+    }
+    put64(header+8,17);
+    put64(header+16,tail);
+    put64(header+24,sample < 16 ? sample : 16);
+    return guest_copy(cpu,base+sizeof(header)+tail*sizeof(entry),entry,sizeof(entry),true) &&
+           guest_copy(cpu,base,header,sizeof(header),true);
+}
+
 /* Publish the handheld and SystemExt Npad rings in the mapped HID ABI. */
+static struct {
+    unsigned confirm_count;
+    bool held;
+    unsigned phase;
+    u64 transition_sample;
+} settings_trace;
+
 static bool update_handheld_input(LoaderProbe *probe, Arm64Cpu *cpu) {
     const u64 npad = probe->hid_shared_addr+0x9a00+8*0x5000;
     const unsigned lifos[] = {0x378, 0x1408};
     bool attached;
     u64 buttons = display_controller_input(&attached);
     u64 sample = ++probe->hid_sample;
+    if (getenv("SWITCHOS_TRACE_SETTINGS")) {
+        bool confirm = (buttons & 1) != 0;
+        if (confirm && !settings_trace.held) {
+            settings_trace.confirm_count++;
+            printf("[SETTINGS TEST] A press %u (HID sample %llu)\n", settings_trace.confirm_count, sample);
+            if (settings_trace.confirm_count == 1) settings_trace.phase = 1;
+            if (settings_trace.confirm_count == 2) {
+                settings_trace.phase = 2;
+                settings_trace.transition_sample = sample;
+            }
+        }
+        settings_trace.held = confirm;
+        if (settings_trace.phase == 2 && sample >= settings_trace.transition_sample+110) settings_trace.phase = 3;
+        if (settings_trace.phase == 3 && sample >= settings_trace.transition_sample+230) settings_trace.phase = 4;
+    }
     u64 tail = sample % 17;
     u8 metadata[0x28] = {0}, identity[32] = {0}, header[32] = {0}, state[0x30] = {0};
     u8 handheld_metadata[5] = {0};
@@ -501,6 +578,88 @@ static bool ipc_first_input(Arm64Cpu *cpu, NvStaticBuffer *in) {
     in->size=desc>>16;
     return in->size != 0;
 }
+static bool time_zone_command(LoaderProbe *probe, Arm64Cpu *cpu, u32 command, u32 sfci,
+                              u8 *payload, u32 *words) {
+    if (!probe->time_zones_loaded) {
+        u64 size = 0;
+        FILE *romfs = open_data_storage_romfs(probe,0x010000000000080eULL,&size);
+        if (romfs) {
+            probe->time_zones = setup_zones_open(romfs,size);
+            fclose(romfs);
+        }
+        probe->time_zones_loaded = true;
+    }
+    const char *selected = probe->time_location[0] ? probe->time_location : "UTC";
+    SetupZoneRule rule;
+    NvStaticBuffer buffer = {0};
+    u64 raw = tls32(cpu,sfci+16) | (u64)tls32(cpu,sfci+20) << 32;
+    switch (command) {
+    case 0:
+        memcpy(payload,selected,strlen(selected)+1);
+        *words=9;
+        return true;
+    case 1:
+    case 4: {
+        char name[36];
+        for (u32 i=0; i<sizeof(name); i+=4) put32((u8 *)name+i,tls32(cpu,sfci+16+i));
+        if (!memchr(name,0,sizeof(name)) || !setup_zone_rule(probe->time_zones,name,&rule)) return false;
+        if (command==4) return ipc_mapped_output(cpu,0,&buffer) && buffer.size>=sizeof(rule) &&
+                               guest_copy(cpu,buffer.address,(u8 *)&rule,sizeof(rule),true);
+        memcpy(probe->time_location,name,sizeof(name));
+        return true;
+    }
+    case 2:
+        put32(payload,(u32)setup_zones_count(probe->time_zones));
+        *words=1;
+        return true;
+    case 3: {
+        s32 index=(s32)raw;
+        size_t total=setup_zones_count(probe->time_zones);
+        if (index<0 || (size_t)index>total) return false;
+        ipc_mapped_output(cpu,0,&buffer);
+        u32 count=buffer.size/36;
+        if (count>total-(size_t)index) count=(u32)(total-(size_t)index);
+        for (u32 i=0;i<count;i++) {
+            char entry[36]={0};
+            const char *name=setup_zone_name(probe->time_zones,(size_t)index+i);
+            memcpy(entry,name,strlen(name));
+            if (!guest_copy(cpu,buffer.address+i*36,(u8 *)entry,sizeof(entry),true)) return false;
+        }
+        put32(payload,count);
+        *words=1;
+        return true;
+    }
+    case 100:
+    case 101:
+    case 201:
+    case 202: {
+        if (command==100 || command==201) {
+            if (!ipc_first_input(cpu,&buffer) || buffer.size<sizeof(rule) ||
+                !guest_copy(cpu,buffer.address,(u8 *)&rule,sizeof(rule),false)) return false;
+        } else if (!setup_zone_rule(probe->time_zones,selected,&rule)) return false;
+        SetupCalendar cal = {0};
+        if (command==100 || command==101) {
+            if (!setup_zone_calendar(&rule,(s64)raw,&cal)) return false;
+            memcpy(payload,&cal,sizeof(cal));
+            *words=sizeof(cal)/4;
+        } else {
+            memcpy(&cal,&raw,sizeof(raw));
+            s64 times[2];
+            u32 count=setup_zone_posix(&rule,&cal,times);
+            buffer=(NvStaticBuffer){0};
+            ipc_first_output(cpu,&buffer);
+            if (count>buffer.size/8) count=buffer.size/8;
+            if (count && !guest_copy(cpu,buffer.address,(u8 *)times,count*8,true)) return false;
+            put32(payload,count);
+            *words=1;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 static bool vi_open_layer(Arm64Cpu *cpu) {
     NvStaticBuffer out;
     if (!ipc_first_output(cpu, &out) || out.size < 0x3c) return false;
@@ -628,6 +787,8 @@ static void update_silent_voices(LoaderProbe *probe, Arm64Cpu *cpu, NvStaticBuff
 }
 
 /* Connect establishes producer state only; it does not provide buffers or a GPU. */
+static bool gpu_present_sync(LoaderProbe *p, Arm64Cpu *cpu);
+
 static bool binder_transaction(LoaderProbe *p, Arm64Cpu *cpu, u32 id, u32 code) {
     NvStaticBuffer in, out;
     bool have_input = ipc_first_input(cpu, &in);
@@ -733,7 +894,8 @@ static bool binder_transaction(LoaderProbe *p, Arm64Cpu *cpu, u32 id, u32 code) 
             u8 *source = malloc(bytes);
             size_t pixels = (size_t)w*h*4;
             u8 *rgba = malloc(pixels);
-            bool ready = source && rgba &&
+            /* Rendered pixels are written back from Metal lazily; present needs them now. */
+            bool ready = source && rgba && gpu_present_sync(p, cpu) &&
                 guest_copy(cpu, p->nvmap[nv].address+offset, source, bytes, false) &&
                 surface_decode_rgba8(source, bytes, w, h, pitch, layout == 3, block_height, rgba, pixels);
             free(source);
@@ -750,7 +912,8 @@ static bool binder_transaction(LoaderProbe *p, Arm64Cpu *cpu, u32 id, u32 code) 
                 }
                 u64 before_present = frame_profile_time();
                 display_update(rgba, w, h);
-                p->binder_next_frame_tick = cpu->system_counter + 960000; /* 60 Hz at 19.2 MHz. */
+                /* Leave runnable time for guest workers between frame submissions. */
+                p->binder_next_frame_tick = cpu->system_counter + 19200000 / 60;
                 frame_profile_finish(profile_begin, before_present);
                 printf("[HLE] Consumed guest frame from slot %u (%ux%u)\n", slot, w, h);
             }
@@ -971,6 +1134,20 @@ typedef struct {
     u64 generation;
 } ChannelMemory;
 
+static u64 gpu_memory_generation;
+static bool channel_memory(void *context, u64 address, u8 *data, size_t size, bool write);
+
+/* Write Metal-rendered pixels back to guest memory outside a GPU submission. */
+static bool gpu_present_sync(LoaderProbe *p, Arm64Cpu *cpu) {
+    ChannelMemory memory = {.probe = p, .cpu = cpu, .translate_lock = PTHREAD_MUTEX_INITIALIZER,
+                            .generation = ++gpu_memory_generation};
+    metal_gpu_bind_memory(channel_memory, &memory);
+    bool ok = metal_gpu_flush();
+    metal_gpu_bind_memory(NULL, NULL);
+    pthread_mutex_destroy(&memory.translate_lock);
+    return ok;
+}
+
 static bool channel_memory(void *context, u64 address, u8 *data, size_t size, bool write) {
     ChannelMemory *memory = context;
     /* Small cache of host-contiguous spans (not single pages): a full-surface
@@ -1087,9 +1264,8 @@ static bool gpu_submit(LoaderProbe *p, Arm64Cpu *cpu, u32 command, u32 request,
                          (s32)(channel->syncpoint - get32(header+20)) < 0)))
         return false;
     const u32 before = channel->syncpoint;
-    static u64 submission;
     ChannelMemory memory = {.probe = p, .cpu = cpu, .translate_lock = PTHREAD_MUTEX_INITIALIZER,
-                            .generation = ++submission};
+                            .generation = ++gpu_memory_generation};
     channel->parallel_raster = true;
     channel->timestamp = cpu->system_counter;
     u64 profile_begin = frame_profile_time();
@@ -1125,6 +1301,11 @@ static bool gpu_submit(LoaderProbe *p, Arm64Cpu *cpu, u32 command, u32 request,
     if (profile_begin) frame_profile.gpu += frame_profile_time() - profile_begin;
     pthread_mutex_destroy(&memory.translate_lock);
     if (trace_ipc_calls()) printf("[GPU] Executed %u FIFO entries, syncpoint 1=%u\n",entries,channel->syncpoint);
+    if (getenv("SWITCHOS_GPU_STATS")) {
+        u64 metal_draws, cpu_draws;
+        metal_gpu_stats(&metal_draws, &cpu_draws);
+        printf("[GPU-STATS] metal=%llu cpu=%llu\n", (unsigned long long)metal_draws, (unsigned long long)cpu_draws);
+    }
     if (getenv("SWITCHOS_GPU_STATS"))
         printf("[GPU-STATS] draws submitted=%llu completed=%llu skipped_geom=%llu failed=%llu clears_ok=%llu clears_failed=%llu\n",
                (unsigned long long)channel->draw_stats.submitted, (unsigned long long)channel->draw_stats.completed,
@@ -1291,10 +1472,10 @@ typedef struct { const char *iface; u32 command; u8 kind; u64 value; const char 
 
 /* Services qlaunch's NPDM grants that no running sysmodule or other HLE provides.
    Names it is not granted still go to the real sm, which refuses them. */
-static const char *const trace_services[] = { "olsc:s", "audctl", "pctl:s", "acc:su", "acc:u1", "nifm:s", "btm:sys", "friend:m",
+static const char *const trace_services[] = { "olsc:s", "audctl", "pctl:s", "acc:su", "acc:u1", "acc:u0", "nifm:s", "btm:sys", "friend:m",
     "pdm:qry", "ovln:snd", "audin:u", "banana", "bcat:m", "bsd:a", "bsdcfg", "capmtp", "caps:a", "erpt:c", "erpt:r",
-    "eupld:r", "htc", "htc:tenv", "htcs:sys", "hwopus", "irs", "ldn:s", "mig:usr", "mii:e", "miiimg", "news:m",
-    "nfp:sys", "ngc:u", "ngct:s", "nim:shp", "notif:s", "npns:s", "nsd:u", "ntc", "prepo:m", "prepo:s", "sfdnsres", "ssl", "time:u" };
+    "eupld:r", "htc", "htc:tenv", "htcs:sys", "hwopus", "irs", "ldn:s", "mig:usr", "mii:e", "miiimg", "news:m", "news:c", "news:p", "news:v", "news:a",
+    "nfp:sys", "ngc:u", "ngct:s", "nim:shp", "notif:s", "npns:s", "nsd:u", "nsd:a", "ntc", "prepo:u", "prepo:m", "prepo:s", "sfdnsres", "ssl", "time:u" };
 static const TraceReply trace_replies[] = {
     { "", UINT32_MAX, TR_EMPTY, 0, NULL }, /* sentinel; real entries are added as the guest asks */
     { "olsc:s", 10000, TR_OBJECT, 0, "olsc:s" },   /* CloneService -> IOlscServiceForSystemService */
@@ -1321,15 +1502,16 @@ static const TraceReply trace_replies[] = {
     { "pctl:IParentalControlService", 145601, TR_ZEROS, 0x44, NULL }, /* play-timer settings v2: helper 0x8061d10 copies 0x44 bytes; zero = timer off */
     { "pctl:IParentalControlService", 1403, TR_U8, 0, NULL }, /* IsPairingActive: false */
     { "pctl:IParentalControlService", 1432, TR_EVENT, 0, NULL }, /* GetSynchronizationEvent (helper 0x800ac58 reads a copy handle) */
+    { "pctl:IParentalControlService", 1451, TR_EMPTY, 0, NULL }, /* No play timer is configured. */
+    { "pctl:IParentalControlService", 1452, TR_EMPTY, 0, NULL }, /* StopPlayTimer */
     { "pctl:IParentalControlService", 1453, TR_U8, 0, NULL },    /* IsPlayTimerEnabled: false */
     { "pctl:IParentalControlService", 1455, TR_U8, 0, NULL },    /* IsRestrictedByPlayTimer: false */
     { "pctl:IParentalControlService", 1454, TR_U64, 0, NULL },   /* GetPlayTimerRemainingTime: TimeSpan (helper reads x at +0x20), 0 */
     { "pctl:IParentalControlService", 1459, TR_ZEROS, 0x18, NULL }, /* play-timer state: helper 0x8060138 reads 0x18 bytes; zero = off */
     { "ns:IContentManagementInterface", 47, TR_U64, 0x640000000ULL, NULL }, /* GetTotalSpaceSize(storage): 25 GiB */
     { "ns:IContentManagementInterface", 48, TR_U64, 0x600000000ULL, NULL }, /* GetFreeSpaceSize(storage): 24 GiB, fresh */
-    /* CheckSdCardMountStatus: no SD card. Caller 0x89ca070 stores the code and posts a status
-       message, so the value may matter; fs SdCardNotPresent (2002-2001) is inferred, not verified. */
-    { "ns:IContentManagementInterface", 43, TR_FAIL, 0xfa202, NULL },
+    /* CheckSdCardMountStatus: there is no outstanding SD mount error. */
+    { "ns:IContentManagementInterface", 43, TR_EMPTY, 0, NULL },
     { "nifm:s", 5, TR_OBJECT, 0, "nifm:IGeneralService" }, /* CreateGeneralService(pid,u64): same out-object helper 0x800a0a0 as pctl:s 1 */
     { "nifm:IGeneralService", 4, TR_OBJECT, 0, "nifm:IRequest" }, /* CreateRequest(u32 preset): helper 0x8055668 reads out object id */
     { "nifm:IGeneralService", 17, TR_U8, 1, NULL },     /* IsWirelessCommunicationEnabled (u8 helper 0x8055c00): on */
@@ -1340,21 +1522,48 @@ static const TraceReply trace_replies[] = {
     { "btm:IBtmSystemCore", 8, TR_EVENT_U8, 1, NULL }, /* AcquireGamepadPairingEvent: same shape */
     { "friend:m", 0, TR_OBJECT, 0, "friend:IFriendService" }, /* CreateFriendService: domain out-object helper 0x800a900 */
     { "ovln:snd", 0, TR_OBJECT, 0, "ovln:ISender" }, /* OpenSender(name="overlay"): helper 0x809f960 reads out object */
+    { "ovln:ISender", 0, TR_EMPTY, 0, NULL }, /* No separate overlay process in standalone HOME. */
     /* Unidentified; no input; reply = u8 at +0x10 then 0x50-byte struct (helper 0x82da940). Zero = none. */
     { "ns:IApplicationManagerInterface", 4023, TR_ZEROS, 0x58, NULL },
     { "ns:IApplicationManagerInterface", 4022, TR_EVENT, 0, NULL }, /* no input; helper 0x8005a60 extracts one copy handle */
     /* ListApplicationRecord(out buffer, s32 offset) -> s32 count (1 B buffer, helper 0x80eaa80): no apps installed */
     { "ns:IReadOnlyApplicationRecordInterface", 3, TR_U32, 0, NULL },
-    { "acc:su", 2, TR_ZEROBUF, 0, NULL }, /* ListAllUsers(out Uid[8]): fresh console, no users */
-    { "acc:su", 3, TR_ZEROBUF, 0, NULL }, /* ListOpenUsers: none */
-    { "acc:su", 0, TR_U32, 0, NULL },     /* GetUserCount: 0 */
-    { "acc:u1", 0, TR_U32, 0, NULL },
-    { "acc:u1", 2, TR_ZEROBUF, 0, NULL },
-    { "acc:u1", 3, TR_ZEROBUF, 0, NULL },
     { "ns:IDownloadTaskInterface", 707, TR_EMPTY, 0, NULL }, /* EnableAutoCommit (result-only helper 0x8006174) */
-    { "news:m#0", 30100, TR_U32, 0, NULL }, /* INewsService u32 query (helper 0x80dff54): 0, nothing subscribed */
+    { "news:m", 0, TR_OBJECT, 0, "news:INewsService" },
+    { "news:c", 0, TR_OBJECT, 0, "news:INewsService" },
+    { "news:p", 0, TR_OBJECT, 0, "news:INewsService" },
+    { "news:p", 3, TR_OBJECT, 0, "news:IDeviceNewsDatabaseService" },
+    { "news:IDeviceNewsDatabaseService", 1, TR_U32, 0, NULL }, /* Count: empty offline database. */
+    { "news:a", 0, TR_OBJECT, 0, "news:INewsService" },
+    { "news:v", 0, TR_OBJECT, 0, "news:INewsService" },
+    { "news:INewsService", 30100, TR_U32, 0, NULL }, /* GetSubscriptionStatus: no channel subscriptions */
+    { "news:INewsService", 30101, TR_U32, 0, NULL }, /* GetTopicList: empty offline news database */
+    { "news:INewsService", 30200, TR_U8, 0, NULL },  /* IsSystemUpdateRequired */
+    { "news:INewsService", 10100, TR_EMPTY, 0, NULL }, /* PostLocalNews */
+    { "news:INewsService", 20100, TR_EMPTY, 0, NULL }, /* SetPassphrase: no news server */
+    { "news:INewsService", 30110, TR_EMPTY, 0, NULL },
+    { "news:INewsService", 30201, TR_U32, 0, NULL },   /* GetDefaultTopicList: empty */
+    { "news:INewsService", 30300, TR_EMPTY, 0, NULL }, /* RequestImmediateReception */
+    { "news:INewsService", 40100, TR_EMPTY, 0, NULL }, /* SetSubscriptionStatus */
+    { "news:INewsService", 40101, TR_EMPTY, 0, NULL }, /* RequestAutoSubscription */
+    { "news:INewsService", 40200, TR_EMPTY, 0, NULL }, /* ClearStorage */
+    { "news:INewsService", 40201, TR_EMPTY, 0, NULL }, /* ClearSubscriptionStatusAll */
+    { "nsd:a", 13, TR_EMPTY, 0, NULL },              /* DeleteSettings: no imported NSD settings */
+    { "nsd:a", 14, TR_EMPTY, 0, NULL },              /* Settings import/delete: nothing to import */
+    { "nsd:a", 15, TR_EMPTY, 0, NULL },
+    { "nsd:a", 16, TR_EMPTY, 0, NULL },
     { "notif:s", 1510, TR_ZEROS, 16, NULL }, /* unidentified: u8 in, 16-byte struct out (helper 0x80ed180); zero */
+    { "bcat:m", 0, TR_OBJECT, 0, "bcat:IBcatService" },
+    { "bcat:IBcatService", 30300, TR_EMPTY, 0, NULL }, /* Register offline system delivery tasks. */
+    { "friend:IFriendService", 20701, TR_ZEROS, 16, NULL }, /* No local play history. */
+    { "friend:IFriendService", 20100, TR_U32, 0, NULL }, /* GetFriendCount */
+    { "friend:IFriendService", 20101, TR_U32, 0, NULL }, /* GetNewlyFriendCount */
+    { "friend:IFriendService", 20200, TR_ZEROS, 8, NULL }, /* GetReceivedFriendRequestCount */
+    { "friend:IFriendService", 22010, TR_U32, 0, NULL }, /* No invitation notifications. */
+    { "acc:IManagerForSystemService", 0, TR_U8, 0, NULL }, /* Offline user has no linked account. */
+    { "erpt:c", 0, TR_EMPTY, 0, NULL }, /* SubmitContext is handled locally. */
     { "prepo:m", 20102, TR_EMPTY, 0, NULL }, /* play report save: domain result-only helper 0x80e4730 */
+    { "prepo:m", 20103, TR_EMPTY, 0, NULL }, /* SaveSystemReportWithUser, handled locally. */
     { "prepo:s", 20102, TR_EMPTY, 0, NULL }, /* SaveSystemReport, acknowledged locally. */
     { "ns:IDownloadTaskInterface", 708, TR_EMPTY, 0, NULL }, /* DisableAutoCommit */
     { "nifm:IGeneralService", 18, TR_FAIL, 0xf601, NULL }, /* GetInternetConnectionStatus: not connected; caller 0x82c02b0 skips on error */
@@ -1370,6 +1579,21 @@ static const TraceReply trace_replies[] = {
     { "pctl:IParentalControlService", 1457, TR_EVENT, 0, NULL }, /* GetPlayTimerEventToRequestSuspension */
     { "pctl:IParentalControlService", 1458, TR_U8, 0, NULL },    /* IsPlayTimerAlarmDisabled: false */
     { "pctl:IParentalControlService", 1473, TR_EVENT, 0, NULL }, /* GetUnlinkedEvent */
+    /* qlaunch calls 935 through result-only helper 0x8006174 (no output). Failing it
+       sent qlaunch down an error path that jumped to PC=0. */
+    { "ns:IApplicationManagerInterface", 935, TR_EMPTY, 0, NULL },
+    { "ns:IApplicationManagerInterface", 4053, TR_EMPTY, 0, NULL },
+    { "ns:IApplicationManagerInterface", 70, TR_EMPTY, 0, NULL }, /* ResumeAll: no installs pending. */
+    /* mii:e GetDatabaseService(u32) -> IDatabaseService (out-object helper 0x8055668).
+       A fresh console has an empty Mii database. */
+    { "mii:e", 0, TR_OBJECT, 0, "mii:IDatabaseService" },
+    { "mii:IDatabaseService", 0, TR_U8, 0, NULL },    /* IsUpdated: no */
+    { "mii:IDatabaseService", 1, TR_U8, 0, NULL },    /* IsFullDatabase: no */
+    { "mii:IDatabaseService", 2, TR_U32, 0, NULL },   /* GetCount: 0 */
+    { "mii:IDatabaseService", 3, TR_U32, 0, NULL },   /* Get: 0 entries written */
+    { "mii:IDatabaseService", 4, TR_U32, 0, NULL },   /* Get1: 0 entries written */
+    { "mii:IDatabaseService", 9, TR_U32, 0, NULL }, /* Get3: empty user Mii database. */
+    { "mii:IDatabaseService", 22, TR_EMPTY, 0, NULL }, /* SetInterfaceVersion */
 };
 
 #define TRACE_SESSIONS 32
@@ -1399,6 +1623,272 @@ static int trace_new_session(const char *iface) {
 
 static void trace_finish(Arm64Cpu *cpu, LoaderProbe *probe) {
     probe->ipc_return_pc = 0; cpu->x[0] = 0; cpu->pc += 4; cpu->cycle_count++;
+}
+
+/* Storage and its accessors hold independent domain references to the same bytes. */
+typedef struct {
+    size_t size, references;
+    u8 bytes[];
+} AppletStorageData;
+
+typedef struct AppletStorageObject {
+    u32 id;
+    bool accessor;
+    AppletStorageData *data;
+    struct AppletStorageObject *next;
+} AppletStorageObject;
+
+static u32 applet_next_object(LoaderProbe *probe) {
+    if (probe->next_storage_object < 0x1000) probe->next_storage_object = 0x1000;
+    return probe->next_storage_object++;
+}
+
+static u32 applet_storage_object(LoaderProbe *probe, AppletStorageData *data, bool accessor) {
+    AppletStorageObject *obj = malloc(sizeof(*obj));
+    if (!obj) return 0;
+    *obj = (AppletStorageObject){applet_next_object(probe), accessor, data, probe->applet_storages};
+    probe->applet_storages = obj;
+    data->references++;
+    return obj->id;
+}
+
+static void applet_storage_release(AppletStorageObject **link) {
+    AppletStorageObject *obj = *link;
+    *link = obj->next;
+    if (--obj->data->references == 0) free(obj->data);
+    free(obj);
+}
+
+static bool applet_queue_input(LoaderProbe *probe, Arm64Cpu *cpu, u32 sfci,
+                               AppletStorageObject **head, AppletStorageObject **tail) {
+    u32 header = tls32(cpu,sfci-16);
+    u32 offset = sfci + (header >> 16);
+    if (((header >> 8) & 0xff) != 1 || offset > 252) return false;
+    u32 id = tls32(cpu,offset);
+    AppletStorageObject *source = probe->applet_storages;
+    while (source && source->id != id) source = source->next;
+    if (!source || source->accessor) return false;
+    AppletStorageObject *msg = malloc(sizeof(*msg));
+    if (!msg) return false;
+    *msg = (AppletStorageObject){.data = source->data};
+    msg->data->references++;
+    if (*tail) (*tail)->next = msg;
+    else *head = msg;
+    *tail = msg;
+    return true;
+}
+
+static bool applet_storage_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 object,
+                                u32 cmd, u32 sfci, u32 token, bool close) {
+    bool create = !close && object == 0x10b && cmd == 10;
+    bool push = !close && object == 0x100 && cmd == 20;
+    bool pop = !close && object == 0x114 && cmd == 20;
+    AppletStorageObject **link = &probe->applet_storages;
+    while (*link && (*link)->id != object) link = &(*link)->next;
+    if (!create && !push && !pop && !*link) return false;
+
+    u8 ipc[256] = {0};
+    u32 child = 0, words = 0, result = 0;
+    u64 arg = sfci ? ((u64)tls32(cpu,sfci+20) << 32) | tls32(cpu,sfci+16) : 0;
+    if (close) {
+        applet_storage_release(link);
+    } else if (push) {
+        if (!applet_queue_input(probe,cpu,sfci,&probe->channel_head,&probe->channel_tail)) result = 0xf601;
+        else {
+            AppletStorageData *message=probe->channel_tail->data;
+            if (probe->program.title_id==STARTER_TITLE_ID && setup_state_end_message(message->bytes,message->size))
+                probe->setup_end_requested=true;
+            if (probe->event_writer && !probe->event_pending) {
+                ipc_event_svc(probe,cpu,0x11,token,true,NULL,&probe->event_writer);
+                return true;
+            }
+        }
+    } else if (pop) {
+        AppletStorageObject *msg = probe->channel_head;
+        if (!msg) result = 0x680; /* NoDataInChannel */
+        else {
+            child = applet_storage_object(probe,msg->data,false);
+            if (!child) result = 0xf601;
+            else {
+                applet_storage_release(&probe->channel_head);
+                if (!probe->channel_head) {
+                    probe->channel_tail = NULL;
+                    if (probe->event_writer && !probe->event_pending) {
+                        probe->cleared_channel_child = child;
+                        ipc_event_svc(probe,cpu,0x12,token,true,NULL,&probe->event_writer);
+                        return true;
+                    }
+                }
+            }
+        }
+    } else if (create) {
+        /* The Switch application-memory pool is finite. Reject oversized allocations. */
+        AppletStorageData *data = arg <= 64*1024*1024 ? calloc(1, sizeof(*data) + arg) : NULL;
+        if (data) {
+            data->size = arg;
+            child = applet_storage_object(probe, data, false);
+            if (!child) free(data);
+        }
+        if (!child) result = 0xf601;
+    } else {
+        AppletStorageObject *obj = *link;
+        AppletStorageData *data = obj->data;
+        if (!obj->accessor && cmd == 0) {
+            child = applet_storage_object(probe, data, true);
+            if (!child) result = 0xf601;
+        } else if (obj->accessor && cmd == 0) {
+            words = 2;
+            put64(ipc+48, data->size);
+        } else if (obj->accessor && (cmd == 10 || cmd == 11)) {
+            NvStaticBuffer buffer = {0};
+            bool read = cmd == 11;
+            bool valid = read ? ipc_first_output(cpu,&buffer) : ipc_first_input(cpu,&buffer);
+            if (!valid || arg > data->size || buffer.size > data->size - arg ||
+                !guest_copy(cpu,buffer.address,data->bytes+(size_t)arg,buffer.size,read))
+                result = 0xf601;
+        } else result = 0xf601;
+    }
+    put32(ipc+4,12 + words + (child != 0));
+    put32(ipc+16,child != 0);
+    put32(ipc+32,0x4f434653);
+    put32(ipc+40,result);
+    put32(ipc+44,token);
+    if (child) put32(ipc+48,child);
+    if (!write_tls(cpu,ipc)) return false;
+    trace_finish(cpu,probe);
+    return true;
+}
+
+typedef struct SetupInvocation {
+    u32 object, applet_id, reader, writer, reader170, writer170, result;
+    bool finished;
+    AppletStorageObject *inputs, *last_input;
+    AppletStorageData *output;
+    struct SetupInvocation *next;
+} SetupInvocation;
+
+static void setup_invocation_release(SetupInvocation **link) {
+    SetupInvocation *app = *link;
+    *link = app->next;
+    while (app->inputs) applet_storage_release(&app->inputs);
+    if (app->output && --app->output->references == 0) free(app->output);
+    free(app);
+}
+
+static bool run_setup_applet(LoaderProbe *probe, SetupInvocation *app) {
+    AppletStorageObject *common = app->inputs;
+    AppletStorageObject *argument = common ? common->next : NULL;
+    if (!argument || common->data->size != 0x20) return false;
+    AppletStorageData *in = argument->data;
+    size_t size = app->applet_id == 0x10 ? 0x18 : app->applet_id == 0xe ? 2 : 4;
+    AppletStorageData *output = calloc(1,sizeof(*output) + size);
+    if (!output) return false;
+    bool valid = false;
+    if (app->applet_id == 0xe) {
+        const u64 eula_title = 0x010000000000080cULL;
+        u32 id = data_storage_object(probe,eula_title);
+        for (u32 i = 0; id && i < probe->data_storage_count; ++i) {
+            if (probe->data_storage[i].object_id == id) {
+                valid = setup_eula_show(probe->data_storage[i].fp,probe->data_storage[i].size,
+                                        probe->language_code,in->bytes,in->size);
+                break;
+            }
+        }
+    }
+    if (app->applet_id == 0xf)
+        valid = setup_netconnect(in->bytes,in->size,output->bytes);
+    if (app->applet_id == 0x10 && in->size == 0xa0 && get32(in->bytes) == 5) {
+        if (!setup_profile_create(&probe->setup_profiles,output->bytes+8))
+            put32(output->bytes,0x27c); /* User canceled. */
+        valid = true;
+    }
+    if (!valid) {
+        free(output);
+        return false;
+    }
+    output->references = 1;
+    output->size = size;
+    app->output = output;
+    return true;
+}
+
+static bool library_applet_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 object,
+                                u32 cmd, u32 sfci, u32 token, bool close) {
+    bool create = !close && object == 0x10b && (cmd == 0 || cmd == 3);
+    SetupInvocation **link = &probe->library_applets;
+    while (*link && (*link)->object != object) link = &(*link)->next;
+    if (!create && !*link) return false;
+
+    u32 result = 0, child = 0, reader = 0;
+    SetupInvocation *app = *link;
+    if (create) {
+        u32 id = tls32(cpu,sfci+16);
+        printf("[Applet] Requested library applet 0x%x\n",id);
+        if ((id != 0xe && id != 0xf && id != 0x10) || !(app = calloc(1,sizeof(*app)))) result = 0xf601;
+        else {
+            app->object = child = applet_next_object(probe);
+            app->applet_id = id;
+            app->next = probe->library_applets;
+            probe->library_applets = app;
+        }
+    } else if (close) {
+        /* Readers were returned to the client. Release our kernel writer handles. */
+        if (app->writer) probe->close_applet_writers[probe->close_applet_writer_count++] = app->writer;
+        if (app->writer170) probe->close_applet_writers[probe->close_applet_writer_count++] = app->writer170;
+        setup_invocation_release(link);
+        if (probe->close_applet_writer_count) {
+            u32 *writer = &probe->close_applet_writers[--probe->close_applet_writer_count];
+            ipc_event_svc(probe,cpu,0x16,token,true,NULL,writer);
+            return true;
+        }
+    } else if (cmd == 0 || cmd == 170) {
+        /* Starter requests a second readable event on firmware 22+. */
+        u32 *read_handle = cmd == 0 ? &app->reader : &app->reader170;
+        u32 *write_handle = cmd == 0 ? &app->writer : &app->writer170;
+        if (!*read_handle && !probe->event_pending) {
+            probe->signal_new_applet_event = cmd == 0 && app->finished;
+            ipc_event_svc(probe,cpu,0x45,token,true,read_handle,write_handle);
+            return true;
+        }
+        reader = *read_handle;
+        if (!reader) result = 0xf601;
+    } else if (cmd == 100 && !app->finished) { /* PushInData */
+        if (!applet_queue_input(probe,cpu,sfci,&app->inputs,&app->last_input)) result = 0xf601;
+    } else if (cmd == 10 && !app->finished) { /* Start */
+        app->result = run_setup_applet(probe,app) ? 0 : 0xf601;
+        app->finished = true;
+        if (app->writer && !probe->event_pending) {
+            ipc_event_svc(probe,cpu,0x11,token,true,NULL,&app->writer);
+            return true;
+        }
+    } else if (cmd == 30 && app->finished) { /* GetResult */
+        result = app->result;
+    } else if (cmd == 101) { /* PopOutData */
+        if (!app->output) result = 0x680;
+        else {
+            child = applet_storage_object(probe,app->output,false);
+            if (child) { app->output->references--; app->output = NULL; }
+            else result = 0xf601;
+        }
+    } else if (cmd != 1 && cmd != 50 && cmd != 60 && cmd != 80 && cmd != 90) {
+        printf("[Applet] Unsupported accessor command %u on applet 0x%x\n",cmd,app->applet_id);
+        result = 0xf601;
+    }
+
+    if (app && !create && !close) printf("[Applet] accessor applet 0x%x cmd %u -> 0x%x\n",
+                                         app->applet_id, cmd, result);
+    u8 ipc[256] = {0};
+    put32(ipc+4,reader ? 0x8000000cu : 12 + (child != 0 || cmd == 1));
+    if (cmd == 1 && app && !close) ipc[48] = app->finished;
+    if (reader) { put32(ipc+8,2); put32(ipc+12,reader); }
+    put32(ipc+16,child != 0);
+    put32(ipc+32,0x4f434653);
+    put32(ipc+40,result);
+    put32(ipc+44,token);
+    if (child) put32(ipc+48,child);
+    if (!write_tls(cpu,ipc)) return false;
+    trace_finish(cpu,probe);
+    return true;
 }
 
 /* Returns true if the SVC at cpu->pc was consumed. */
@@ -1434,6 +1924,144 @@ static void trace_print_stack(Arm64Cpu *cpu) {
     printf("\n");
 }
 
+/* The profile object must keep referring to the UID passed to GetProfile even
+   if additional users are registered while that object is open. */
+static const char *const profile_ifaces[SETUP_MAX_PROFILES] = {
+    "acc:IProfile/0", "acc:IProfile/1", "acc:IProfile/2", "acc:IProfile/3",
+    "acc:IProfile/4", "acc:IProfile/5", "acc:IProfile/6", "acc:IProfile/7"
+};
+
+static const char *const profile_editor_ifaces[SETUP_MAX_PROFILES] = {
+    "acc:IProfileEditor/0", "acc:IProfileEditor/1", "acc:IProfileEditor/2", "acc:IProfileEditor/3",
+    "acc:IProfileEditor/4", "acc:IProfileEditor/5", "acc:IProfileEditor/6", "acc:IProfileEditor/7"
+};
+
+static bool trace_account_step(LoaderProbe *probe, Arm64Cpu *cpu, const char *iface,
+                               int owner, bool domain, u32 sfci, u32 cmd, u32 token) {
+    SetupProfiles *profiles = &probe->setup_profiles;
+    SetupProfile *profile = NULL;
+    unsigned profile_index = 0;
+    bool editor = false;
+    for (unsigned i = 0; i < profiles->count; i++) {
+        if (iface != profile_ifaces[i] && iface != profile_editor_ifaces[i]) continue;
+        profile = &profiles->entries[i];
+        profile_index = i;
+        editor = iface == profile_editor_ifaces[i];
+        break;
+    }
+    if (!profile && strcmp(iface,"acc:su") && strcmp(iface,"acc:u1") && strcmp(iface,"acc:u0"))
+        return false;
+
+    u8 reply[256] = {0};
+    u8 *payload = reply + (domain ? 48 : 32);
+    u32 result = 0, words = 0, child = 0;
+    NvStaticBuffer output = {0};
+    if (profile) {
+        if (cmd == 0 || cmd == 1) { /* IProfile::Get / GetBase */
+            words = 14;
+            memcpy(payload, profile->uid, 16);
+            put64(payload+16, profile->edited_at);
+            memcpy(payload+24, profile->nickname, 32);
+            if (cmd == 0) {
+                u8 user_data[128] = {0};
+                if (probe->profile_metadata_present[profile_index])
+                    memcpy(user_data,probe->profile_metadata[profile_index],sizeof(user_data));
+                else put32(user_data+4,profile->avatar + 1);
+                if (!ipc_first_output(cpu,&output) || output.size < sizeof(user_data) ||
+                    !guest_copy(cpu,output.address,user_data,sizeof(user_data),true)) result = 0xf601;
+            }
+        } else if (cmd == 10 || cmd == 11 || cmd == 20 || cmd == 21) { /* Profile image access */
+            words = 1;
+            put32(payload,(u32)profile->jpeg_size);
+            if ((cmd == 11 || cmd == 21) && (!ipc_first_output(cpu,&output) || output.size < profile->jpeg_size ||
+                !guest_copy(cpu,output.address,profile->jpeg,profile->jpeg_size,true))) result = 0xf601;
+        } else if (cmd == 30) { /* GetImageId */
+            u64 image_hash = 14695981039346656037ULL;
+            for (size_t i = 0; i < profile->jpeg_size; ++i)
+                image_hash = (image_hash ^ profile->jpeg[i]) * 1099511628211ULL;
+            words = 4;
+            put64(payload,get64(profile->uid));
+            put64(payload+8,get64(profile->uid+8) ^ image_hash);
+        } else if (editor && cmd == 100) { /* IProfileEditor::Store */
+            u8 base[0x38], metadata[0x80];
+            NvStaticBuffer input;
+            if (!guest_copy(cpu,cpu->tpidrro_el0+sfci+16,base,sizeof(base),false) ||
+                memcmp(base,profile->uid,16) || !memchr(base+24,0,32) ||
+                !ipc_first_input(cpu,&input) || input.size < sizeof(metadata) ||
+                !guest_copy(cpu,input.address,metadata,sizeof(metadata),false)) result = 0xf601;
+            else {
+                profile->edited_at = get64(base+16);
+                memcpy(profile->nickname,base+24,32);
+                memcpy(probe->profile_metadata[profile_index],metadata,sizeof(metadata));
+                probe->profile_metadata_present[profile_index] = true;
+            }
+        } else return false;
+    } else if (cmd == 0 || cmd == 50) { /* GetUserCount / IsUserRegistrationRequestPermitted */
+        words = 1;
+        put32(payload,cmd == 0 ? profiles->count : profiles->count < SETUP_MAX_PROFILES);
+    } else if (cmd == 1 || cmd == 5 || cmd == 401 || ((cmd == 102 || cmd == 205) && !strcmp(iface,"acc:su"))) {
+        /* GetUserExistence / GetProfile / GetProfileEditor. Both profile
+           interfaces share the same base read operations. */
+        u8 uid[16];
+        for (unsigned i=0; i<4; i++) put32(uid+4*i,tls32(cpu,sfci+16+4*i));
+        int index = setup_profile_find(profiles,uid);
+        if (cmd == 1) {
+            words = 1;
+            payload[0] = index >= 0;
+        } else if (index < 0) result = 0xc87c; /* Account::UserNotFound */
+        else if (cmd == 401) words = 1; /* No profile PIN is configured. */
+        else {
+            const char *child_iface = cmd == 102 ? "acc:IManagerForSystemService" :
+                                      cmd == 205 ? profile_editor_ifaces[index] : profile_ifaces[index];
+            if (domain) {
+                if (trace_sessions[owner].object_count >= TRACE_OBJECTS) result = 0xf601;
+                else {
+                    u32 slot = trace_sessions[owner].object_count++;
+                    child = trace_sessions[owner].next_object++;
+                    trace_sessions[owner].objects[slot].id = child;
+                    trace_sessions[owner].objects[slot].iface = child_iface;
+                }
+            } else {
+                int session = trace_new_session(child_iface);
+                if (session < 0) result = 0xf601;
+                else child = trace_sessions[session].handle;
+            }
+        }
+    } else if (cmd == 2 || cmd == 3) { /* ListAllUsers / ListOpenUsers */
+        u8 uids[SETUP_MAX_PROFILES*16] = {0};
+        if (cmd == 2) {
+            for (unsigned i=0; i<profiles->count; i++) memcpy(uids+16*i,profiles->entries[i].uid,16);
+        }
+        if (!ipc_first_output(cpu,&output)) result = 0xf601;
+        else {
+            size_t bytes = output.size < sizeof(uids) ? output.size : sizeof(uids);
+            if (!guest_copy(cpu,output.address,uids,bytes,true)) result = 0xf601;
+        }
+    } else if (cmd == 4 || cmd == 51 || cmd == 52) { /* GetLastOpenedUser / TrySelectUserWithoutInteraction */
+        words = 4;
+        if (cmd != 4 && profiles->count == 1 && !(tls32(cpu,sfci+16) & 0xff))
+            memcpy(payload, profiles->entries[0].uid, 16);
+    } else return false;
+
+    u32 header = domain ? 32 : 16;
+    put32(reply+4, (domain ? 12 : 8) + words + (domain && child ? 1 : 0));
+    if (child && domain) {
+        put32(reply+16,1);
+        put32(payload,child);
+    } else if (child) {
+        put32(reply+4,0x80000008);
+        put32(reply+8,0x20);
+        put32(reply+12,child);
+    }
+    put32(reply+header,0x4f434653);
+    put32(reply+header+8,result);
+    put32(reply+header+12,token);
+    printf("[Account] %s command %u result 0x%x\n",iface,cmd,result);
+    if (!write_tls(cpu,reply)) return false;
+    trace_finish(cpu,probe);
+    return true;
+}
+
 static bool trace_service_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 svc) {
     u32 handle = (u32)cpu->x[0];
     u8 ipc[256] = {0};
@@ -1443,8 +2071,26 @@ static bool trace_service_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 svc) {
         memcpy(name, &lo, 4); memcpy(name + 4, &hi, 4);
         for (size_t i = 0; i < sizeof(trace_services)/sizeof(trace_services[0]); ++i) {
             if (strcmp(name, trace_services[i])) continue;
-            if (!program_allows(probe, name)) return false; /* not granted: the real sm refuses it */
-            int s = trace_new_session(trace_services[i]);
+            /* Every news:* port serves the same IServiceCreator; the SDK picks one
+               by build flavour and does not recover from a refusal. */
+            const char *iface = trace_services[i];
+            /* SDK telemetry selects a client endpoint by build flavour. Both
+               ports use the same local report sink in this emulator. */
+            if (!strcmp(name,"prepo:u")) {
+                if (program_allows(probe,"prepo:m")) iface = "prepo:m";
+                else if (program_allows(probe,"prepo:s")) iface = "prepo:s";
+            }
+            if (strncmp(name, "news:", 5) && !program_allows(probe, iface)) {
+                /* A service emulated here has no guest registration. Return SM's
+                   normal access error immediately so SDK privilege probes can
+                   continue to a service the NPDM actually grants. */
+                put32(ipc,0x11); put32(ipc+4,1); put32(ipc+8,0x1015);
+                if (!write_tls(cpu,ipc)) return false;
+                printf("[TRACE] sm denied %s (not in client service grants)\n",name);
+                trace_finish(cpu,probe);
+                return true;
+            }
+            int s = trace_new_session(iface);
             if (s < 0) return false;
             put32(ipc, 0x11); put32(ipc+4, 0x80000001u); put32(ipc+8, 0x20); put32(ipc+12, trace_sessions[s].handle);
             if (!write_tls(cpu, ipc)) return false;
@@ -1531,12 +2177,20 @@ static bool trace_service_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 svc) {
             if (trace_sessions[d].objects[i].id == object) iface = trace_sessions[d].objects[i].iface;
         if ((tls32(cpu, dh) & 0xff) == 2) {
             printf("[TRACE] %s domain close object %u (%s)\n", trace_sessions[s].iface, object, iface ? iface : "?");
+            for (u32 i = 0; i < trace_sessions[d].object_count; i++) {
+                if (trace_sessions[d].objects[i].id == object) {
+                    trace_sessions[d].objects[i] = trace_sessions[d].objects[--trace_sessions[d].object_count];
+                    break;
+                }
+            }
             put32(ipc+4, 12); put32(ipc+32, 0x4f434653); put32(ipc+44, token);
             if (!write_tls(cpu, ipc)) return false;
             trace_finish(cpu, probe); return true;
         }
         if (!iface) iface = "?";
     }
+
+    if (trace_account_step(probe,cpu,iface,d,domain,sfci,command,token)) return true;
 
     const TraceReply *r = trace_lookup(iface, command);
     /* Auto-classify by qlaunch's generic CMIF helper. Each helper below was disassembled and
@@ -2028,49 +2682,74 @@ static void sleep_guest_until(LoaderProbe *probe, Arm64Cpu *cpu, u64 ticks) {
     cpu_inject_svc(cpu,0xb);
 }
 
-bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
-    static u64 atlas_tid, atlas_count, atlas_prev;
-    static unsigned phase_logs;
-    static u64 atlas_last, atlas_kernel;
-    if (cpu->ttbr0_el1 == probe->program_ttbr && !(cpu->pstate & 15)) {
-        u64 pc = cpu->pc;
-        if (pc == 0x8349620) atlas_tid = cpu->tpidrro_el0;
-        if (pc == 0x83496b4 || pc == 0x83496fc || pc == 0x8349510)
-            fprintf(stderr,"[LATE-PHASE] pc=%llx c=%llu tid=%llx\n",pc,cpu->cycle_count,cpu->tpidrro_el0);
-        u32 thins = mem_read32(&g_bus,mmu_translate(cpu,pc));
-        if (thins == 0xd4000101 || thins == 0xd4000121 || thins == 0xd4000191 ||
-            thins == 0xd40001a1 || thins == 0xd40001c1)
-            fprintf(stderr,"[THREAD] pc=%llx op=%x tid=%llx x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx\n",
-                    pc,(thins >> 5) & 0xffff,cpu->tpidrro_el0,cpu->x[0],cpu->x[1],cpu->x[2],cpu->x[3],cpu->x[4]);
-
-        if (atlas_tid && cpu->tpidrro_el0 == atlas_tid) {
-            ++atlas_count;
-            atlas_last=cpu->system_counter;
-            bool svc = (mem_read32(&g_bus, mmu_translate(cpu, pc)) & 0xffe0001f) == 0xd4000001;
-            if (atlas_count == 1 || !(atlas_count % 200000) || (svc && pc != atlas_prev)) {
-                fprintf(stderr, "[WORKER] n=%llu c=%llu pc=%llx lr=%llx ins=%x x0=%llx x1=%llx x2=%llx x8=%llx x9=%llx\n",
-                        atlas_count, cpu->cycle_count, pc, cpu->x[30], mem_read32(&g_bus, mmu_translate(cpu, pc)),
-                        cpu->x[0], cpu->x[1], cpu->x[2], cpu->x[8], cpu->x[9]);
-                if (svc) atlas_prev = pc;
-            }
-        }
-        if (phase_logs < 80 && (pc == 0x8349490 || pc == 0x8349510 || pc == 0x80c3680 || pc == 0x83496b4 || pc == 0x83496fc)) {
-            ++phase_logs;
-            fprintf(stderr, "[PHASE] c=%llu pc=%llx tid=%llx x0=%llx\n", cpu->cycle_count, pc, cpu->tpidrro_el0, cpu->x[0]);
-        }
+static void trace_settings_step(Arm64Cpu *cpu) {
+    enum { start = 0x8000000, end = 0x8bd4000, bytes = (end-start)/32 };
+    static u8 coverage[3][bytes];
+    static bool saved;
+    unsigned phase = settings_trace.phase;
+    static u64 scene;
+    static unsigned long next_sample;
+    if (cpu->pc == 0x85f57dc) {
+        scene = cpu->x[0];
+        printf("[SETTINGS-SUBSCENE] scene=%llx parent=%llx\n", scene,cpu->x[1]);
     }
+    if (scene && cpu->cycle_count >= next_sample) {
+        next_sample = cpu->cycle_count+3000000;
+        u64 node = mem_read64(&g_bus,mmu_translate(cpu,scene+672));
+        u64 label = node ? mem_read64(&g_bus,mmu_translate(cpu,node+48)) : 0;
+        char name[48] = {0};
+        if (label) guest_copy(cpu,label,(u8 *)name,sizeof(name)-1,false);
+        printf("[SETTINGS-SUBSCENE] state=%s index=%u flags=%x/%x node=%llx\n",name,
+            mem_read32(&g_bus,mmu_translate(cpu,scene+680)),
+            mem_read32(&g_bus,mmu_translate(cpu,scene+2168)),
+            mem_read32(&g_bus,mmu_translate(cpu,scene+2256)),node);
+    }
+    if (cpu->pc == 0x824a108) {
+        printf("[SETTINGS-HEAP] request=%llx thread=%llx\n",cpu->x[1],cpu->tpidrro_el0);
+        trace_print_stack(cpu);
+    }
+    if (cpu->pc == 0x824a10c) {
+        printf("[SETTINGS-HEAP] result=%llx heap=%llx thread=%llx\n",cpu->x[0],cpu->x[1],cpu->tpidrro_el0);
+        trace_print_stack(cpu);
+    }
+    if (phase && phase < 4 && cpu->pc >= start && cpu->pc < end) {
+        unsigned index = (cpu->pc-start)/4;
+        coverage[phase-1][index/8] |= 1u << (index%8);
+    }
+    if (phase == 4 && !saved) {
+        saved = true;
+        FILE *out = fopen("/tmp/dec-settings-coverage.bin","wb");
+        if (out) { fwrite(coverage,1,sizeof(coverage),out); fclose(out); }
+    }
+    if (cpu->pc == 0x8b2bf60) {
+        char name[64] = {0};
+        if (cpu->x[1]) guest_copy(cpu,cpu->x[1],(u8 *)name,sizeof(name)-1,false);
+        printf("[SETTINGS-LOCK] lock %s phase=%u\n",name,phase);
+        trace_print_stack(cpu);
+    }
+    switch (cpu->pc) {
+        case 0x8465be8: case 0x85f565c: case 0x85fc0e0: case 0x87d3534:
+        case 0x87dc908: case 0x87ddac4: case 0x87ddb74: case 0x87de3d0:
+        case 0x8977160: case 0x89771d0: case 0x89833d0: case 0x8983444:
+        case 0x8986d10: case 0x8986d84: case 0x89aeca0:
+            printf("[SETTINGS-SCENE] pc=%llx phase=%u\n",cpu->pc,phase);
+            trace_print_stack(cpu);
+    }
+}
 
-    if (atlas_count >= 250000 && cpu->tpidrro_el0 == atlas_tid && (cpu->pstate & 15) &&
-        cpu->system_counter - atlas_last < 50000 && atlas_kernel++ < 20000)
-        fprintf(stderr, "[KWORK] n=%llu t=%llu c=%llu core=%u pc=%llx esr=%llx elr=%llx x8=%llx x9=%llx\n",
-                atlas_count,cpu->system_counter,cpu->cycle_count,cpu->core_id,cpu->pc,cpu->esr_el1,cpu->elr_el1,cpu->x[8],cpu->x[9]);
+bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 insn) {
+    if (display_take_home_press()) {
+        probe->home_message_pending = true;
+    }
     /* Deliver vsync even when its consumer is asleep in the kernel. Borrow a
        running user thread only while executing the real SignalEvent SVC; its
        registers and PC are restored by the continuation below. */
     u32 periodic_writer = 0;
     u64 *last_signal = NULL;
     if (!probe->event_pending && cpu->ttbr0_el1 == probe->program_ttbr && (cpu->pstate & 15) == 0) {
-        if (probe->vsync_writer && cpu->system_counter - probe->vsync_last >= 320000) {
+        if (probe->home_message_pending && !probe->home_message_signaled && probe->applet_message_writer) {
+            periodic_writer = probe->applet_message_writer;
+        } else if (probe->vsync_writer && cpu->system_counter - probe->vsync_last >= 320000) {
             periodic_writer = probe->vsync_writer;
             last_signal = &probe->vsync_last;
         } else if (probe->audio_started && probe->audren_event_writer &&
@@ -2089,8 +2768,9 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
         }
     }
     /* IPC and other SVC sites must still pass through their normal hooks. */
-    if (periodic_writer && (mem_read32(&g_bus, mmu_translate(cpu, cpu->pc)) & 0xffe0001f) != 0xd4000001) {
-        *last_signal = cpu->system_counter;
+    if (periodic_writer && (insn & 0xffe0001f) != 0xd4000001) {
+        if (last_signal) *last_signal = cpu->system_counter;
+        else probe->home_message_signaled = true;
         probe->vsync_pump = probe->event_pending = true;
         probe->event_vi = false;
         probe->ipc_event_reader = probe->ipc_event_writer = NULL;
@@ -2116,7 +2796,7 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
     if (probe->event_pending && !probe->event_gate_bypassed &&
         (cpu->pstate & 0xf) == 5 && cpu->ttbr0_el1 == probe->program_ttbr &&
         (cpu->esr_el1 & 0xffff) == probe->injected_svc && (cpu->pstate & PSTATE_Z) &&
-        mem_read32(&g_bus, mmu_translate(cpu, cpu->pc)) == 0x540003e0 &&
+        insn == 0x540003e0 &&
         mem_read32(&g_bus, mmu_translate(cpu, cpu->pc - 4)) == 0xf240015f &&
         mem_read32(&g_bus, mmu_translate(cpu, cpu->pc - 8)) == 0x9aca252a) {
         cpu->pstate &= ~PSTATE_Z; cpu_step(cpu); cpu->pstate |= PSTATE_Z;
@@ -2148,8 +2828,11 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
         } else if (probe->injected_svc == 0x45 && probe->ipc_event_reader) {
             *probe->ipc_event_writer = result ? 0 : (u32)cpu->x[1];
             *probe->ipc_event_reader = result ? 0 : (u32)cpu->x[2];
-            if (!result && probe->ipc_event_reader == &probe->sleep_lock_reader && probe->sleep_lock_held) {
-                cpu->x[0] = probe->sleep_lock_writer;
+            bool signal_now = probe->signal_new_applet_event;
+            probe->signal_new_applet_event = false;
+            if (!result && (signal_now || (probe->ipc_event_reader == &probe->event_reader && probe->channel_head) || (probe->ipc_event_reader == &probe->sleep_lock_reader && probe->sleep_lock_held) ||
+                            probe->ipc_event_reader == &probe->launchable_reader)) {
+                cpu->x[0] = *probe->ipc_event_writer;
                 probe->injected_svc = 0x11;
                 probe->event_gate_bypassed = false;
                 cpu_inject_svc(cpu,0x11);
@@ -2170,6 +2853,13 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
             /* The buffer has already been accepted by the silent output. */
             if (result) printf("[HLE] Audio output event signal failed: 0x%x\n", result);
             result = 0;
+        } else if (probe->injected_svc == 0x16) {
+            if (probe->close_applet_writer_count) {
+                cpu->x[0] = probe->close_applet_writers[--probe->close_applet_writer_count];
+                probe->event_gate_bypassed = false;
+                cpu_inject_svc(cpu,0x16);
+                return true;
+            }
         } else if (probe->injected_svc == 0x11 || probe->injected_svc == 0x12) {
             /* Signal or clear an existing event. The IPC reply uses the SVC result. */
         } else if (probe->event_nv) {
@@ -2197,6 +2887,17 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
         if (probe->event_vi) { put32(reply+16, 0x4f434653); put32(reply+24, result); put32(reply+28, probe->event_token); if (probe->event_nv && !result) put32(reply+4, 0x80000009u); }
         else { put32(reply+32, 0x4f434653); put32(reply+40, result); put32(reply+44, probe->event_token); }
         if (!event_copy) put32(reply+4, probe->event_vi ? 8 : 12);
+        if (probe->home_message_reply && probe->injected_svc == 0x12) {
+            put32(reply+4,13);
+            put32(reply+48,APPLET_MESSAGE_HOME_PRESSED);
+            probe->home_message_reply = false;
+        }
+        if (probe->cleared_channel_child && probe->injected_svc == 0x12) {
+            put32(reply+4,13);
+            put32(reply+16,1);
+            put32(reply+48,probe->cleared_channel_child);
+            probe->cleared_channel_child = 0;
+        }
         if (!write_tls(cpu, reply)) return false;
         probe->ipc_event_reader = probe->ipc_event_writer = NULL;
         memcpy(cpu->x, probe->event_regs, sizeof(probe->event_regs));
@@ -2213,18 +2914,29 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                    probe->program.name, cpu->core_id, (unsigned long long)cpu->pc);
         }
         if (probe->program_ttbr && cpu->ttbr0_el1 == probe->program_ttbr) {
+            static int settings_debug = -1;
+            if (settings_debug < 0) settings_debug = getenv("SWITCHOS_TRACE_SETTINGS") != NULL;
+            if (settings_debug) trace_settings_step(cpu);
+            if (probe->home_heap_base && cpu->pc == 0x8000000ULL + HOME_HEAP_SETUP_OFFSET &&
+                cpu->x[9] == 0x92bafe0 && cpu->x[10] == 0x2f94000) {
+                cpu->x[9] = probe->home_heap_base;
+                cpu->x[10] = HOME_HEAP_CAPACITY;
+                printf("[LOADER] Using expanded HOME Menu heap\n");
+            }
             if (probe->hid_map_pc && cpu->pc == probe->hid_map_pc && cpu->tpidrro_el0 == probe->hid_map_thread) {
                 probe->hid_map_pc = 0;
                 if (!(u32)cpu->x[0]) {
                     probe->hid_shared_addr = probe->hid_map_addr;
-                    probe->hid_sample = probe->hid_tick = 0;
+                    probe->hid_sample = probe->hid_tick = probe->touch_sample = 0;
                 }
             }
-            if (probe->hid_shared_addr && probe->npad_active &&
-                cpu->system_counter - probe->hid_tick >= 320000) {
+            if (probe->hid_shared_addr && (probe->npad_active || probe->touch_active) &&
+                (probe->hid_input_pending || cpu->system_counter - probe->hid_tick >= 320000)) {
+                probe->hid_input_pending = false;
                 probe->hid_tick = cpu->system_counter;
-                if (!update_handheld_input(probe,cpu)) {
-                    fprintf(stderr,"[HLE] Failed to write mapped handheld input\n");
+                if ((probe->npad_active && !update_handheld_input(probe,cpu)) ||
+                    (probe->touch_active && !update_touch_input(probe,cpu))) {
+                    fprintf(stderr,"[HLE] Failed to write mapped HID input\n");
                     probe->hid_shared_addr = 0;
                 }
             }
@@ -2287,7 +2999,6 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                 }
                 svc_pend[i].ret_pc = 0;
             }
-            u32 insn = mem_read32(&g_bus, mmu_translate(cpu, cpu->pc));
             if ((insn & 0xffe0001f) == 0xd4000001) {
                 u32 svc = (insn >> 5) & 0xffff;
                 /* One-shot per (thread,caller) census of what each thread blocks
@@ -2368,6 +3079,11 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                 u8 ipc[256] = {0};
                 const u32 ldn_manager = 0xffff101cu, ldn_monitor = 0xffff101du;
                 const u32 lp2p_manager = 0xffff101eu, lp2p_monitor = 0xffff101fu;
+                if (svc == 0x16 && handle && handle == probe->launchable_reader) {
+                    /* This keeper belongs to the self controller and is shared by its clients. */
+                    trace_finish(cpu,probe);
+                    return true;
+                }
                 if ((svc == 0x21 || svc == 0x16) && trace_service_step(probe, cpu, svc)) return true;
                 const u32 psm_handle = 0xffff1020u, psm_session = 0xffff1021u;
                 /* psm (power state): full battery on a connected charger. */
@@ -2975,9 +3691,17 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     bool handheld_set = touch_request && cmd == 128 && tls32(cpu, sfci+24) <= 2 &&
                                         tls32(cpu, sfci+28) == 0;
                     bool handheld_get = touch_request && cmd == 129;
+                    bool hold_set = touch_request && cmd == 120 &&
+                                    tls32(cpu, sfci+24) <= 1 && tls32(cpu, sfci+28) == 0;
+                    bool hold_get = touch_request && cmd == 121;
+                    u32 npad_id = tls32(cpu, sfci+16);
+                    /* The virtual Joy-Con pair already uses the dual assignment. */
+                    bool dual_assignment = touch_request && cmd == 124 &&
+                                           (npad_id < 8 || npad_id == 0x10 || npad_id == 0x20);
                     bool style_set = touch_request && cmd == 100;
                     bool style_get = touch_request && cmd == 101;
                     if (handheld_set) probe->npad_handheld_mode = tls32(cpu, sfci+24);
+                    if (hold_set) probe->npad_joy_hold_type = tls32(cpu, sfci+24);
                     if (style_set) probe->npad_style_set = tls32(cpu, sfci+16);
                     bool vib_permitted = touch_request && cmd == 205; /* IsVibrationPermitted: true */
                     bool vib_permit = touch_request && cmd == 204;    /* PermitVibration(bool): empty */
@@ -2985,14 +3709,27 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     bool send_vibration = touch_request && (cmd == 201 || cmd == 206); /* No haptic output device. */
                     bool open_vibration = touch_request && cmd == 203;
                     bool activate_vibration = handle == hid_vibration_list && (type == 4 || type == 6) && cmd == 0;
-                    bool controller_config = handheld_set || handheld_get || style_set || style_get;
-                    bool common_policy = handle == hid_system && (type == 4 || type == 6) && cmd == 303;
+                    bool controller_config = handheld_set || handheld_get || hold_set || hold_get ||
+                                             dual_assignment || style_set || style_get;
+                    bool system_request = handle == hid_system && (type == 4 || type == 6);
+                    bool common_policy = system_request && cmd == 303;
+                    bool enumerate_pads = system_request && cmd == 703; /* No extra unique-pad devices. */
+                    bool rails_connected = system_request && cmd == 525;
+                    bool hotfix_policy = system_request && cmd == 1120; /* Virtual pads have no firmware updater. */
+                    bool usb_firmware_session = system_request && (cmd == 1131 || cmd == 1135);
+                    bool usb_firmware_required = system_request && cmd == 1132;
                     if (common_policy) probe->npad_system_policy = true;
                     if (npad) probe->npad_active = cmd != 104;
                     if (create) probe->hid_resource_open = true;
-                    bool handled = create || shared || query || npad || touch_range || activate_touch || common_policy || controller_config || vib_permitted || vib_permit || open_vibration || activate_vibration || vibration_info || send_vibration || type == 2;
+                    bool handled = create || shared || query || npad || touch_range || activate_touch || common_policy ||
+                                   enumerate_pads || rails_connected ||
+                                   hotfix_policy || usb_firmware_session || usb_firmware_required ||
+                                   controller_config || vib_permitted || vib_permit || open_vibration ||
+                                   activate_vibration || vibration_info || send_vibration || type == 2;
                     printf("[HLE] hid handle=0x%x type=%u command=%u%s\n", handle, type, cmd, handled ? "" : " unhandled");
-                    put32(ipc+4, create || shared || open_vibration ? 0x80000008u : handheld_get || vibration_info ? 10 : query || style_get || vib_permitted ? 9 : 8);
+                    put32(ipc+4, create || shared || open_vibration ? 0x80000008u :
+                                 handheld_get || hold_get || vibration_info || enumerate_pads ? 10 :
+                                 query || style_get || vib_permitted || rails_connected || usb_firmware_required ? 9 : 8);
                     if (create || shared || open_vibration) {
                         put32(ipc+8, shared ? 2 : 0x20);
                         put32(ipc+12, create ? hid_resource : open_vibration ? hid_vibration_list : probe->hid_shared_handle);
@@ -3002,8 +3739,10 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     put32(ipc+28, token);
                     if (query) put32(ipc+32, 0x1000);
                     if (handheld_get) put64(ipc+32, probe->npad_handheld_mode);
+                    if (hold_get) put64(ipc+32, probe->npad_joy_hold_type);
                     if (style_get) put32(ipc+32, probe->npad_style_set);
                     if (vib_permitted) put32(ipc+32, 1);
+                    if (rails_connected) put32(ipc+32, display_controller_attached());
                     if (get32(ipc+24) == 0xf601) {
                         /* Same verified non-domain getter helpers as set:sys: zero of the helper's width. */
                         u64 hret = (cpu->x[29] && !(cpu->x[29] & 7)) ? mem_read64(&g_bus, mmu_translate(cpu, cpu->x[29] + 8)) : 0;
@@ -3062,15 +3801,110 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                             probe->ipc_return_pc=0; cpu->x[0]=0; cpu->pc+=4; cpu->cycle_count++; return true;
                         }
                     }
+                    if (handle == setsys_handle && type == 6 && (command == 21 || command == 22)) {
+                        /* Each EulaVersion has a version, region, clock type and two timestamps. */
+                        enum { record_size = 0x30 };
+                        NvStaticBuffer buffer = {0};
+                        bool ok = true;
+                        if (command == 21) {
+                            ipc_mapped_output(cpu,0,&buffer);
+                            u32 count = buffer.size / record_size;
+                            if (count > probe->eula_version_count) count = probe->eula_version_count;
+                            if (count) ok = guest_copy(cpu,buffer.address,probe->eula_versions,count*record_size,true);
+                            put32(ipc+32,probe->eula_version_count);
+                        } else {
+                            ipc_first_input(cpu,&buffer);
+                            ok = buffer.size % record_size == 0;
+                            u8 *versions = ok && buffer.size ? malloc(buffer.size) : NULL;
+                            if (buffer.size) ok = versions && guest_copy(cpu,buffer.address,versions,buffer.size,false);
+                            if (ok) {
+                                free(probe->eula_versions);
+                                probe->eula_versions = versions;
+                                probe->eula_version_count = buffer.size / record_size;
+                            } else free(versions);
+                        }
+                        put32(ipc+4,command == 21 ? 9 : 8);
+                        put32(ipc+16,0x4f434653);
+                        put32(ipc+24,ok ? 0 : 0xf601);
+                        put32(ipc+28,token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        probe->ipc_return_pc=0; cpu->x[0]=0; cpu->pc+=4; cpu->cycle_count++;
+                        return true;
+                    }
+                    if (type == 6 && ((handle == setsys_handle && (command == 77 || command == 78)) ||
+                                      (handle == set_handle && command == 11))) {
+                        NvStaticBuffer buffer;
+                        size_t size = sizeof(probe->device_nickname);
+                        u8 nickname[sizeof(probe->device_nickname)];
+                        bool ok;
+                        if (command == 78) {
+                            ok = ipc_first_input(cpu,&buffer) && buffer.size >= size &&
+                                 guest_copy(cpu,buffer.address,nickname,size,false) &&
+                                 memchr(nickname,0,size);
+                            if (ok) memcpy(probe->device_nickname,nickname,size);
+                        } else {
+                            ok = ipc_mapped_output(cpu,0,&buffer) && buffer.size >= size &&
+                                 guest_copy(cpu,buffer.address,probe->device_nickname,size,true);
+                        }
+                        put32(ipc+4,8);
+                        put32(ipc+16,0x4f434653);
+                        put32(ipc+24,ok ? 0 : 0xf601);
+                        put32(ipc+28,token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
+                    if (handle == setsys_handle && type == 6 && (command == 71 || command == 72)) {
+                        /* SleepSettings consists of flags, handheld timeout and console timeout. */
+                        for (unsigned i = 0; i < 3; ++i) {
+                            if (command == 72) probe->sleep_settings[i] = tls32(cpu, sfci + 16 + 4*i);
+                            else put32(ipc + 32 + 4*i, probe->sleep_settings[i]);
+                        }
+                        put32(ipc+4, command == 71 ? 11 : 8);
+                        put32(ipc+16, 0x4f434653);
+                        put32(ipc+28, token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
+                    if (handle == setsys_handle && type == 6 && (command == 0 || command == 57 || command == 136 || command == 137)) {
+                        bool valid = true;
+                        if (command == 57) {
+                            u32 region = tls32(cpu,sfci+16);
+                            valid = region <= 5;
+                            if (valid) probe->region_code = region;
+                        } else if (command == 137) {
+                            probe->keyboard_layout = tls32(cpu,sfci+16);
+                        } else if (command == 136) {
+                            put32(ipc+32,probe->keyboard_layout);
+                        } else {
+                            probe->language_code = (u64)tls32(cpu,sfci+16) | (u64)tls32(cpu,sfci+20) << 32;
+                        }
+                        put32(ipc+4,command == 136 ? 9 : 8);
+                        put32(ipc+16,0x4f434653);
+                        put32(ipc+24,valid ? 0 : 0xf601);
+                        put32(ipc+28,token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        probe->ipc_return_pc=0; cpu->x[0]=0; cpu->pc+=4; cpu->cycle_count++;
+                        return true;
+                    }
+                    if (handle == setsys_handle && type == 6 && command == 321) {
+                        /* GetDefaultAccountUserSettings returns a 64-byte record
+                           with no local account preferences configured. */
+                        put32(ipc+4,24);
+                        put32(ipc+16,0x4f434653);
+                        put32(ipc+28,token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
                     /* set:sys fixed-size struct getters (fresh-console defaults). */
                     if (handle==setsys_handle && type==6) {
                         static const struct { u32 command, size; u32 words[8]; const char *what; } setsys_structs[] = {
-                            { 71, 12, {0, 3, 0}, "GetSleepSettings: flags 0, handheld 10 min, TV 1 hour" },
                             { 79, 4, {1}, "GetProductModel: 1 (Nx)" },
                             { 63, 4, {0}, "GetPrimaryAlbumStorage: 0 (NAND)" },
                             { 17, 4, {0}, "GetAccountSettings: flags 0" },
                             { 31, 4, {0}, "GetAccountNotificationSettings(out buffer): 0 entries (no accounts)" },
-                            { 136, 4, {0}, "unidentified u32 getter (helper 0x8006c94): 0" },
                             { 29, 0x18, {0x300, 2, 9, 0, 21, 0}, "GetNotificationSettings: news+lamp, volume high, 9:00-21:00" },
                             { 62, 4, {0}, "GetDebugModeFlag: off" },
                             { 69, 4, {1}, "GetNfcEnableFlag: on" },
@@ -3114,6 +3948,8 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                             put32(probe->initial_launch_settings+i,tls32(cpu,sfci+16+i));
                     }
                     bool launch_flags = handle == setsys_handle && type == 6 && command == 126;
+                    bool set_launch_flags = handle == setsys_handle && type == 6 && command == 127;
+                    if (set_launch_flags) probe->applet_launch_flags = tls32(cpu,sfci+16);
                     bool get_quest_flag = handle == setsys_handle && type == 6 && command == 47;
                     /* GetHomeMenuSchemeModel (9.0.0+): u32 model, 0 = standard. */
                     bool scheme_model = handle == setsys_handle && type == 6 && command == 185;
@@ -3172,18 +4008,19 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                         version=ipc_first_output(cpu,&out) && out.size>=sizeof(probe->system_version) &&
                             guest_copy(cpu,out.address,probe->system_version,sizeof(probe->system_version),true);
                     }
-                    printf("[HLE] %s type %u command %u%s\n", handle==nssu_handle ? "ns:su" : handle==nsvm_handle ? "ns:vm" : handle==nsam_handle ? "ns:am2" : handle==setsys_handle ? "set:sys" : handle==set_handle ? "set" : "pl:u", type, command, query || version || language || region || close || font_list || font_info || font_shared || get_color || set_color || get_quest_flag || scheme_model || battery_pct || launch_flags || initial_launch || update_initial_launch || get_tv || set_tv ? "" : " unhandled");
+                    printf("[HLE] %s type %u command %u%s\n", handle==nssu_handle ? "ns:su" : handle==nsvm_handle ? "ns:vm" : handle==nsam_handle ? "ns:am2" : handle==setsys_handle ? "set:sys" : handle==set_handle ? "set" : "pl:u", type, command, query || version || language || region || close || font_list || font_info || font_shared || get_color || set_color || get_quest_flag || scheme_model || battery_pct || launch_flags || set_launch_flags || initial_launch || update_initial_launch || get_tv || set_tv ? "" : " unhandled");
                     put32(ipc+4, font_shared ? 0x80000008u : initial_launch || get_tv ? 16 : language || font_list ? 10 : query || get_color || region || get_quest_flag || scheme_model || battery_pct || launch_flags || (font_info && command>0) ? 9 : 8); put32(ipc+16,0x4f434653);
                     if (font_shared) { put32(ipc+8,2); put32(ipc+12,probe->font_shared_handle); }
-                    put32(ipc+24,query || version || language || region || close || font_list || font_info || font_shared || get_color || set_color || get_quest_flag || scheme_model || battery_pct || launch_flags || initial_launch || update_initial_launch || get_tv || set_tv ? 0 : 0xf601); put32(ipc+28,token);
+                    put32(ipc+24,query || version || language || region || close || font_list || font_info || font_shared || get_color || set_color || get_quest_flag || scheme_model || battery_pct || launch_flags || set_launch_flags || initial_launch || update_initial_launch || get_tv || set_tv ? 0 : 0xf601); put32(ipc+28,token);
                     if (query) put32(ipc+32,0x1000);
                     /* Initial HLE default until settings storage is implemented. */
                     if (get_color) put32(ipc+32,probe->color_set);
+                    if (launch_flags) put32(ipc+32,probe->applet_launch_flags);
                     if (initial_launch) memcpy(ipc+32,probe->initial_launch_settings,sizeof(probe->initial_launch_settings));
                     if (get_tv) memcpy(ipc+32,tv_settings,sizeof(tv_settings));
                     if (get_quest_flag) ipc[32] = 0; /* Retail mode. */
-                    if (region) put32(ipc+32,1); /* Americas, matching en-US. */
-                    if (language) put64(ipc+32,0x53552d6e65ULL); /* en-US */
+                    if (region) put32(ipc+32,probe->region_code);
+                    if (language) put64(ipc+32,probe->language_code);
                     if (font_list) { put32(ipc+32,1); put32(ipc+36,font_list_count); }
                     if (font_info && command>0) put32(ipc+32,command==1 ? 1 : command==2 ? fi_size : fi_offset);
                     if (get32(ipc+24) == 0xf601) {
@@ -3247,30 +4084,50 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     }
                     bool open_clock = domain && object == 1 && command <= 5;
                     bool current_time = domain && object >= 0x200 && object <= 0x205 && object != 0x202 && object != 0x203 && command == 0;
-                    /* 0x203 ITimeZoneService: 0 GetDeviceLocationName (0x24-byte name; "UTC" until Setup picks one),
-                       100 ToCalendarTimeWithMyRule(u64 posix) -> CalendarTime(8) + CalendarAdditionalInfo(0x18).
-                       0x202 ISteadyClock: 0 GetCurrentTimePoint -> {s64 seconds, 16-byte clock source id}. */
-                    bool tz_name = domain && object == 0x203 && command == 0;
-                    bool tz_calendar = domain && object == 0x203 && command == 100;
                     bool steady_now = domain && object == 0x202 && command == 0;
-                    u8 tz_payload[0x24] = {0}; u32 tz_words = 0;
-                    if (tz_name) { memcpy(tz_payload, "UTC", 3); tz_words = 9; }
-                    if (tz_calendar) {
-                        time_t posix = (time_t)((u64)tls32(cpu, sfci_offset+16) | (u64)tls32(cpu, sfci_offset+20) << 32);
-                        struct tm tmv; gmtime_r(&posix, &tmv);
-                        tz_payload[0] = (u8)(tmv.tm_year + 1900); tz_payload[1] = (u8)((tmv.tm_year + 1900) >> 8);
-                        tz_payload[2] = (u8)(tmv.tm_mon + 1); tz_payload[3] = (u8)tmv.tm_mday;
-                        tz_payload[4] = (u8)tmv.tm_hour; tz_payload[5] = (u8)tmv.tm_min; tz_payload[6] = (u8)tmv.tm_sec;
-                        put32(tz_payload+8, (u32)tmv.tm_wday); put32(tz_payload+12, (u32)tmv.tm_yday);
-                        memcpy(tz_payload+16, "UTC", 3); /* is_dst 0, utc offset 0 */
-                        tz_words = 8;
-                    }
+                    u8 tz_payload[0x24] = {0};
+                    u32 tz_words = 0;
+                    bool zone_ok = domain && object == 0x203 && sfci_offset &&
+                                   time_zone_command(probe,cpu,command,sfci_offset,tz_payload,&tz_words);
                     if (steady_now) {
                         put64(tz_payload, cpu->system_counter / 19200000ULL);
                         put64(tz_payload+8, 0x5357495443484f53ULL); put64(tz_payload+16, 0x0000000000000001ULL);
                         tz_words = 6;
                     }
-                    bool time_extra = tz_name || tz_calendar || steady_now;
+                    /* Remaining IStaticService / ISystemClock commands the setup clock screen uses. */
+                    static s64 user_clock_offset;
+                    bool static_cmd = domain && object == 1 && !zone_ok && !steady_now;
+                    bool clock_obj = domain && object >= 0x200 && object <= 0x205 && object != 0x202 && object != 0x203;
+                    bool misc_ok = false;
+                    if (static_cmd) {
+                        misc_ok = true;
+                        switch (command) {
+                        case 100: case 200: tz_words = 1; break;                 /* auto-correction off / accuracy insufficient: u8 0 */
+                        case 101: case 50: break;                                /* setters */
+                        case 102: put32(tz_payload, 2019); tz_words = 1; break;  /* GetStandardUserSystemClockInitialYear */
+                        case 51: case 300:
+                            put64(tz_payload, (u64)time(NULL)); tz_words = 2; break;
+                        case 201:                                                /* SteadyClockTimePoint */
+                            put64(tz_payload, cpu->system_counter / 19200000ULL);
+                            put64(tz_payload+8, 0x5357495443484f53ULL); put64(tz_payload+16, 1);
+                            tz_words = 6; break;
+                        default: misc_ok = false;
+                        }
+                    } else if (clock_obj) {
+                        misc_ok = true;
+                        switch (command) {
+                        case 1: user_clock_offset = (s64)((u64)tls32(cpu, sfci_offset+16) | (u64)tls32(cpu, sfci_offset+20) << 32) - (s64)time(NULL);
+                                break;                                           /* SetCurrentTime */
+                        case 3: break;                                           /* SetSystemClockContext */
+                        case 2:                                                  /* GetSystemClockContext */
+                            put64(tz_payload, (u64)(user_clock_offset));
+                            put64(tz_payload+8, cpu->system_counter / 19200000ULL);
+                            put64(tz_payload+16, 0x5357495443484f53ULL); put64(tz_payload+24, 1);
+                            tz_words = 8; break;
+                        default: misc_ok = false;
+                        }
+                    }
+                    bool time_extra = zone_ok || steady_now || misc_ok;
                     printf("[HLE] time:a object %u type %u command %u%s\n", object, type, command,
                            query || convert || open_clock || current_time || time_extra ? "" : " unhandled");
                     if (domain) {
@@ -3278,7 +4135,7 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                         put32(ipc+16, open_clock ? 1 : 0); put32(ipc+32, 0x4f434653);
                         put32(ipc+40, open_clock || current_time || time_extra ? 0 : 0xf601); put32(ipc+44, token);
                         if (open_clock) put32(ipc+48, 0x200+command);
-                        if (current_time) put64(ipc+48, (u64)time(NULL));
+                        if (current_time) put64(ipc+48, (u64)((s64)time(NULL) + user_clock_offset));
                         if (time_extra) memcpy(ipc+48, tz_payload, tz_words * 4);
                     } else {
                         put32(ipc+4, query || convert ? 9 : 8); put32(ipc+16, 0x4f434653);
@@ -3625,9 +4482,16 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                        cadence and starve runnable scene-loading threads. Wait inside
                        Horizon so it can schedule the other threads between frames. */
                     if (!control && object == 0x364 && (command == 0 || command == 3) &&
-                        binder_code == 7 && probe->buffer_queue_connected && !probe->guest_sleep_pc &&
-                        cpu->system_counter < probe->binder_next_frame_tick) {
-                        sleep_guest_until(probe,cpu,probe->binder_next_frame_tick - cpu->system_counter);
+                        binder_code == 3 && probe->buffer_queue_connected && !probe->guest_sleep_pc &&
+                        probe->binder_next_frame_tick) {
+                        u64 deadline = probe->binder_next_frame_tick;
+                        probe->binder_next_frame_tick = 0;
+                        /* Missed refresh deadlines roll to the next refresh, so
+                           runnable scene loaders always get a scheduling window. */
+                        const u64 period = 19200000 / 60;
+                        if (deadline <= cpu->system_counter)
+                            deadline += (1 + (cpu->system_counter-deadline)/period)*period;
+                        sleep_guest_until(probe,cpu,deadline - cpu->system_counter);
                         return true;
                     }
                     bool binder_connected = !control && object == 0x364 && (command == 0 || command == 3) &&
@@ -3691,6 +4555,78 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     u32 raw_object = object;
                     if (object >= 0x201 && object <= 0x20f) object = 0x100 + (object - application_proxy);
                     else if (object == 0x210) object = 0x100;
+                    if (domain && type != 2) {
+                        /* Domain close has no SFCI or buffer descriptors. */
+                        bool close = sfci_offset == 0 && (tls32(cpu,16) & 0xff) == 2;
+                        u32 target = close ? tls32(cpu,20) : object;
+                        if (library_applet_step(probe,cpu,target,command,sfci_offset,token,close)) return true;
+                        if (applet_storage_step(probe,cpu,target,command,sfci_offset,token,close)) return true;
+                    }
+                    const u32 lock_base = 0x181;
+                    const unsigned lock_count = sizeof(probe->applet_locks) / sizeof(probe->applet_locks[0]);
+                    bool open_lock = domain &&
+                        ((object == 0x100 && command >= 30 && command <= 32) ||
+                         (object == 0x114 && (command == 30 || command == 31)));
+                    /* The HomeButton accessor (30) is the default lock slot. */
+                    u32 lock_index = open_lock ? (command == 30 ? 0 : tls32(cpu,sfci_offset+16)) :
+                                     object - lock_base;
+                    if (domain && lock_index < lock_count && (open_lock || (command >= 1 && command <= 4))) {
+                        AppletLock *lock = &probe->applet_locks[lock_index];
+                        if (getenv("SWITCHOS_TRACE_SETTINGS"))
+                            printf("[SETTINGS-AM] object=%x lock=%u cmd=%u held=%u in=%x\n",object,lock_index,command,lock->held,tls32(cpu,sfci_offset+16));
+                        bool get_event = !open_lock && command == 3;
+                        if (get_event && !lock->reader && !probe->event_pending) {
+                            probe->signal_new_applet_event = !lock->held;
+                            ipc_event_svc(probe,cpu,0x45,token,true,&lock->reader,&lock->writer);
+                            return true;
+                        }
+                        bool try_lock = !open_lock && command == 1;
+                        bool acquired = try_lock && !lock->held;
+                        bool return_handle = try_lock && (tls32(cpu,sfci_offset+16) & 1);
+                        if (return_handle && !lock->reader && !probe->event_pending) {
+                            probe->event_retry = true;
+                            ipc_event_svc(probe,cpu,0x45,token,true,&lock->reader,&lock->writer);
+                            return true;
+                        }
+                        if (acquired) lock->held = true;
+                        if (!open_lock && command == 2) {
+                            lock->held = false;
+                            if (lock->writer && !probe->event_pending) {
+                                ipc_event_svc(probe,cpu,0x11,token,true,NULL,&lock->writer);
+                                return true;
+                            }
+                        }
+                        bool boolean = try_lock || (!open_lock && command == 4);
+                        bool with_handle = (get_event || return_handle) && lock->reader;
+                        put32(ipc+4,(with_handle ? 0x80000000u : 0) | (12 + (open_lock || boolean)));
+                        if (with_handle) {
+                            put32(ipc+8,2);
+                            put32(ipc+12,lock->reader);
+                        }
+                        put32(ipc+16,open_lock);
+                        put32(ipc+32,0x4f434653);
+                        put32(ipc+44,token);
+                        if (open_lock) put32(ipc+48,lock_base+lock_index);
+                        else if (boolean) ipc[48] = try_lock ? acquired : lock->held;
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
+                    if (domain && object == 0x101 && command == 9) {
+                        /* The foreground process can launch its next library applet immediately. */
+                        if (!probe->launchable_reader && !probe->event_pending) {
+                            ipc_event_svc(probe,cpu,0x45,token,true,&probe->launchable_reader,&probe->launchable_writer);
+                            return true;
+                        }
+                        put32(ipc+4,0x8000000c);
+                        put32(ipc+8,2);
+                        put32(ipc+12,probe->launchable_reader);
+                        put32(ipc+32,0x4f434653);
+                        put32(ipc+44,token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
                     if (domain && object == 0x101 && command == 230) {
                         /* Starter reads two consecutive byte flags. No flags
                            are configured in the emulated self controller. */
@@ -3709,9 +4645,21 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                         if (command == 1) probe->applet_exit_locks++;
                         else probe->applet_exit_locks--;
                     }
-                    bool set_display = domain && object == 0x101 && command == 50;
-                    if (set_display) probe->handles_display_request = (tls32(cpu, sfci_offset + 16) & 0xff) != 0;
+                    /* The host owns display presentation, sleep and input routing. */
+                    bool set_display = domain && object == 0x101 &&
+                        (command == 50 || command == 51 || command == 60 || command == 72);
+                    if (set_display && command == 50)
+                        probe->handles_display_request = (tls32(cpu, sfci_offset + 16) & 0xff) != 0;
                     bool managed_layers = domain && object == 0x101 && command == 44;
+                    if (domain && object == 0x114 && (command == 11 || command == 12)) {
+                        /* HOME is the only foreground applet in this boot. */
+                        put32(ipc+4,12);
+                        put32(ipc+32,0x4f434653);
+                        put32(ipc+44,token);
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
                     bool foreground = domain && object == 0x114 && command == 10;
                     if (foreground) probe->foreground_requested = true;
                     /* qlaunch uses IApplicationCreator object 0x116 to create
@@ -3750,6 +4698,23 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                         return true;
                     }
                     sleep_event = sleep_event && probe->sleep_lock_reader;
+                    if (domain && object == 0x100 && command == 1) {
+                        bool message = probe->home_message_pending;
+                        probe->home_message_pending = probe->home_message_signaled = false;
+                        if (message && probe->applet_message_writer && !probe->event_pending) {
+                            probe->home_message_reply = true;
+                            ipc_event_svc(probe,cpu,0x12,token,true,NULL,&probe->applet_message_writer);
+                            return true;
+                        }
+                        put32(ipc+4,message ? 13 : 12);
+                        put32(ipc+32,0x4f434653);
+                        put32(ipc+40,message ? 0 : 0x680); /* No messages. */
+                        put32(ipc+44,token);
+                        if (message) put32(ipc+48,APPLET_MESSAGE_HOME_PRESSED);
+                        if (!write_tls(cpu,ipc)) return false;
+                        trace_finish(cpu,probe);
+                        return true;
+                    }
                     bool message_event = domain && object == 0x100 && command == 0;
                     if (message_event && !probe->applet_message_reader && !probe->event_pending) {
                         ipc_event_svc(probe,cpu,0x45,token,true,
@@ -3758,16 +4723,9 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     }
                     message_event = message_event && probe->applet_message_reader;
                     bool channel_event = domain && object == 0x114 && command == 21;
-                    if (channel_event && !probe->event_reader) {
-                        probe->event_pending = true; probe->event_vi = false; probe->event_binder = false; probe->event_nv = false; probe->event_pc = cpu->pc;
-                        probe->event_thread = cpu->tpidrro_el0; probe->event_token = token;
-                        probe->event_pstate = cpu->pstate;
-                        memcpy(probe->event_regs, cpu->x, sizeof(probe->event_regs));
-                        memcpy(probe->event_vectors, cpu->v, sizeof(probe->event_vectors));
-                        cpu->x[0] = 0; cpu->x[1] = 0;
-                        printf("[HLE] Creating Home Menu channel event\n");
-                        probe->injected_svc = 0x45; probe->event_gate_bypassed = false;
-                        cpu_inject_svc(cpu, 0x45); return true;
+                    if (channel_event && !probe->event_reader && !probe->event_pending) {
+                        ipc_event_svc(probe,cpu,0x45,token,true,&probe->event_reader,&probe->event_writer);
+                        return true;
                     }
                     bool resource_id = domain && object == 0x102 && command == 1;
                     /* IWindowController::GetAppletResourceUserId for the
@@ -3789,7 +4747,7 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                     if (common_610)
                         printf("[HLE] Provisional common-state command 610 argument=0x%08x%08x\n",
                                tls32(cpu, sfci_offset+20), tls32(cpu, sfci_offset+16));
-                    bool cpu_boost = domain && object == 0x100 && command == 66;
+                    bool cpu_boost = domain && object == 0x100 && (command == 66 || command == 100);
                     if (cpu_boost) {
                         probe->cpu_boost_mode = tls32(cpu, sfci_offset+16);
                         printf("[HLE] Requested CPU boost mode %u (host speed unchanged)\n", probe->cpu_boost_mode);
@@ -3902,19 +4860,22 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
                        (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1]);
         }
     }
-    /* Loader lacks StartProcess. Bypass only the verified SVC-mask branch for
-       this host-injected call, without editing any guest kernel objects. */
-    if (probe->state == LOADER_PROBE_START && !probe->gate_bypassed &&
+    /* These boot-time calls belong to the emulator's host process manager.
+       Authorize them only while its injected call runs in Loader. */
+    u32 loader_svc = probe->state == LOADER_PROBE_START ? 0x7a :
+                     probe->state == LOADER_PROBE_CREATE_LIMIT ? 0x7d :
+                     probe->state == LOADER_PROBE_SET_LIMIT ? 0x7e : 0;
+    if (loader_svc && !probe->gate_bypassed &&
         (cpu->pstate & 0xf) == 5 && cpu->ttbr0_el1 == probe->ttbr &&
-        (cpu->esr_el1 & 0xffff) == 0x7a && (cpu->pstate & PSTATE_Z) &&
-        mem_read32(&g_bus, mmu_translate(cpu, cpu->pc)) == 0x540003e0 &&
+        (cpu->esr_el1 & 0xffff) == loader_svc && (cpu->pstate & PSTATE_Z) &&
+        insn == 0x540003e0 &&
         mem_read32(&g_bus, mmu_translate(cpu, cpu->pc - 4)) == 0xf240015f &&
         mem_read32(&g_bus, mmu_translate(cpu, cpu->pc - 8)) == 0x9aca252a) {
         cpu->pstate &= ~PSTATE_Z;
         cpu_step(cpu);
         cpu->pstate |= PSTATE_Z;
         probe->gate_bypassed = true;
-        printf("[LOADER] Bypassed SVC capability check for host StartProcess\n");
+        printf("[LOADER] Authorized host process-manager SVC 0x%x\n",loader_svc);
         return true;
     }
     if (probe->state == LOADER_PROBE_WAIT && at_loader_entry(probe, cpu)) {
@@ -3929,9 +4890,15 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
         cpu->x[1] = 9; /* GetInfo: current process resource-limit handle */
         cpu->x[2] = 0;
         cpu->x[3] = 0;
-        printf("[LOADER] Calling GetInfo in guest Loader context, core %u\n", cpu->core_id);
-        probe->state = LOADER_PROBE_GET_INFO;
-        start_svc(cpu, 0x29);
+        if (probe->launch_process && probe->program.title_id == HOME_MENU_TITLE_ID) {
+            probe->state = LOADER_PROBE_CREATE_LIMIT;
+            probe->gate_bypassed = false;
+            start_svc(cpu, 0x7d);
+        } else {
+            printf("[LOADER] Calling GetInfo in guest Loader context, core %u\n", cpu->core_id);
+            probe->state = LOADER_PROBE_GET_INFO;
+            start_svc(cpu, 0x29);
+        }
         return true;
     }
     if ((probe->state < LOADER_PROBE_GET_INFO || probe->state > LOADER_PROBE_CLOSE) ||
@@ -3941,6 +4908,38 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
 
     if (cpu->sp != probe->resume_sp) {
         fprintf(stderr, "[LOADER] Guest exception during injected SVC (reason 0x%llx); stopping probe\n", (unsigned long long)cpu->x[0]);
+        probe->state = LOADER_PROBE_DONE;
+        return false;
+    }
+    if (probe->state == LOADER_PROBE_CREATE_LIMIT || probe->state == LOADER_PROBE_SET_LIMIT) {
+        /* The Home Menu uses the applet memory pool and needs its own budget.
+           The default kernel resource-limit handle is shared by boot sysmodules. */
+        static const u64 applet_limits[] = {512ULL*1024*1024, 256, 384, 64, 512};
+        if (!cpu->x[0]) {
+            if (probe->state == LOADER_PROBE_CREATE_LIMIT) probe->resource_handle = (u32)cpu->x[1];
+            if (probe->resource_index < sizeof(applet_limits)/sizeof(applet_limits[0])) {
+                cpu->x[0] = probe->resource_handle;
+                cpu->x[1] = probe->resource_index;
+                cpu->x[2] = applet_limits[probe->resource_index++];
+                probe->state = LOADER_PROBE_SET_LIMIT;
+                probe->gate_bypassed = false;
+                start_svc(cpu,0x7e);
+                return true;
+            }
+            if (prepare_create(probe,cpu)) {
+                probe->state = LOADER_PROBE_CREATE;
+                start_svc(cpu,0x79);
+                return true;
+            }
+        }
+        fprintf(stderr,"[LOADER] Home Menu resource-limit setup failed at %u: 0x%llx\n",
+                probe->resource_index,(unsigned long long)cpu->x[0]);
+        if (probe->resource_handle) {
+            cpu->x[0] = probe->resource_handle;
+            probe->state = LOADER_PROBE_CLOSE;
+            start_svc(cpu,0x16);
+            return true;
+        }
         probe->state = LOADER_PROBE_DONE;
         return false;
     }
@@ -4076,11 +5075,12 @@ bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu) {
             printf("[LOADER] Calling StartProcess for %s\n", probe->program.name);
             cpu->x[0] = probe->process_handle; cpu->x[1] = probe->program.priority;
             cpu->x[2] = probe->program.core; cpu->x[3] = probe->program.stack_size;
-            probe->state = LOADER_PROBE_START; start_svc(cpu, 0x7a); return true;
+            probe->state = LOADER_PROBE_START; probe->gate_bypassed = false; start_svc(cpu, 0x7a); return true;
         }
         unsigned i = probe->permission_index++;
         ProgramSegment *seg = &probe->program.segments[i];
         u64 size = seg->size + (i == 2 ? (u64)probe->program.bss_size : 0);
+        if (i == 2 && probe->home_heap_base) size = probe->code_size - seg->offset;
         cpu->x[0] = probe->process_handle; cpu->x[1] = 0x8000000ULL + seg->offset;
         cpu->x[2] = (size + 0xfff) & ~0xfffULL; cpu->x[3] = i == 0 ? 5 : i == 1 ? 1 : 3;
         probe->state = LOADER_PROBE_PERMISSION; start_svc(cpu, 0x73); return true;
@@ -4121,6 +5121,12 @@ close_process:
 }
 
 void loader_probe_free(LoaderProbe *probe) {
+    setup_profiles_free(&probe->setup_profiles);
+    setup_zones_close(probe->time_zones);
+    while (probe->library_applets) setup_invocation_release(&probe->library_applets);
+    while (probe->channel_head) applet_storage_release(&probe->channel_head);
+    while (probe->applet_storages) applet_storage_release(&probe->applet_storages);
+    free(probe->eula_versions);
     free(probe->gpu_execution);
     probe->gpu_execution = NULL;
     free(probe->gpu_fifo);

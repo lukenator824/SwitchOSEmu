@@ -6,6 +6,7 @@
 #include "program.h"
 #include "content.h"
 #include "maxwell.h"
+#include "setup_profile.h"
 #include <stdio.h>
 
 typedef struct {
@@ -14,6 +15,11 @@ typedef struct {
     unsigned head, pending;
     bool playing;
 } SilentAudioVoice;
+
+typedef struct {
+    u32 reader, writer;
+    bool held;
+} AppletLock;
 
 /* An opt-in diagnostic of host-initiated SVCs in the real loader process. */
 typedef struct {
@@ -31,12 +37,22 @@ typedef struct {
     u32 event_gpu_fd;
     u32 injected_svc, time_shared_handle, vsync_writer, vsync_reader, binder_writer, binder_reader, nv_writer, nv_reader;
     u64 time_map_pc, time_map_thread, time_map_addr;
+    struct SetupTimeZones *time_zones;
+    bool time_zones_loaded;
+    char time_location[36];
     u64 font_map_pc, font_map_thread, font_map_addr;
     u32 font_shared_handle;
     bool event_hid, hid_resource_open, hid_service_open, npad_active;
     u32 hid_shared_handle;
     u64 hid_map_pc, hid_map_thread, hid_map_addr, hid_shared_addr, hid_sample, hid_tick;
+    u32 npad_joy_hold_type;
+    SetupProfiles setup_profiles;
+    u8 profile_metadata[SETUP_MAX_PROFILES][0x80];
+    bool profile_metadata_present[SETUP_MAX_PROFILES];
+    u32 region_code;
+    u64 language_code;
     u32 touch_width, touch_height, npad_style_set;
+    u64 touch_sample, touch_last_tick;
     u64 npad_handheld_mode;
     u32 audio_rate, audio_samples, audio_mix_buffers;
     SilentAudioVoice audio_voices[256];
@@ -51,7 +67,13 @@ typedef struct {
     u64 vsync_last, audio_event_last, audio_start_tick, binder_event_last;
     bool event_retry; /* after creating an event, re-run the IPC instead of replying */
     u32 applet_message_reader, applet_message_writer;
+    bool home_message_pending, home_message_signaled, home_message_reply;
     u32 sleep_lock_reader, sleep_lock_writer;
+    u32 launchable_reader, launchable_writer;
+    AppletLock applet_locks[4];
+    u32 close_applet_writers[2], close_applet_writer_count;
+    u32 cleared_channel_child;
+    bool signal_new_applet_event;
     bool sleep_lock_held;
     bool starter_requested, starter_started;
     u64 starter_title_id;
@@ -81,7 +103,7 @@ typedef struct {
     u64 registers[31];
     u8 vectors[32][16];
     u32 pstate;
-    u32 resource_handle;
+    u32 resource_handle, resource_index;
     u32 process_handle;
     u64 process_id;
     u64 reg_stack;
@@ -98,8 +120,19 @@ typedef struct {
     u64 gpu_channel_user_data;
     u32 gpu_channel_timeout, gpu_channel_timeslice, gpu_zcull_mode;
     u64 gpu_zcull_address;
-    u32 color_set;
+    u32 color_set, keyboard_layout;
+    u32 sleep_settings[3];
+    u8 device_nickname[0x80];
+    struct SetupInvocation *library_applets;
+    struct AppletStorageObject *applet_storages;
+    struct AppletStorageObject *channel_head, *channel_tail;
+    u32 next_storage_object;
+    u8 *eula_versions;
+    u32 eula_version_count;
+    bool hid_input_pending;
     u8 initial_launch_settings[32];
+    u32 applet_launch_flags;
+    bool setup_end_requested;
     u32 brightness, applied_brightness;
     bool backlight_on, backlight_dimming, backlight_auto;
     MaxwellChannel *gpu_execution;
@@ -132,11 +165,12 @@ typedef struct {
     struct { u64 data_id; FILE *fp; u64 size; u32 object_id; } data_storage[8];
     bool create_process;
     bool launch_process;
-    u64 alias_address, code_size;
+    u64 alias_address, code_size, home_heap_base;
     unsigned permission_index;
     u64 scratch;
     u8 scratch_saved[256];
     enum { LOADER_PROBE_DISABLED, LOADER_PROBE_WAIT, LOADER_PROBE_GET_INFO,
+           LOADER_PROBE_CREATE_LIMIT, LOADER_PROBE_SET_LIMIT,
            LOADER_PROBE_CREATE, LOADER_PROBE_GET_PID, LOADER_PROBE_REG_CONNECT,
            LOADER_PROBE_REG_INIT, LOADER_PROBE_REG_GET_MANAGER, LOADER_PROBE_REG_PROCESS,
            LOADER_PROBE_REG_CLOSE_MANAGER, LOADER_PROBE_REG_CLOSE_SM, LOADER_PROBE_ALIAS, LOADER_PROBE_ALIAS_SIZE,
@@ -146,7 +180,7 @@ typedef struct {
 } LoaderProbe;
 
 int loader_probe_init(LoaderProbe *probe, const char *pk2_dir, const char *exefs, const char *romfs, const char *system_version, const char *font_path, const char *extended_font_path, bool launch);
-bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu);
+bool loader_probe_step(LoaderProbe *probe, Arm64Cpu *cpu, u32 instruction);
 void loader_probe_set_content(LoaderProbe *probe, const ContentIndex *content,
                               const char *keys, const char *hactool);
 void loader_probe_free(LoaderProbe *probe);

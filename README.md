@@ -15,7 +15,7 @@ first-time Setup screen rendered from the guest's own frames — not an HLE mock
 | `src/cpu/arm64.c` | Software ARMv8-A interpreter (MMU/page-walk + software TLB) |
 | `src/hw/tegra_x1.c` | Tegra X1 SoC model (GIC, clock/power/memory-controller MMIO) |
 | `src/hw/maxwell.c` | Maxwell GPU command processor (FIFO + method decode + macro engine) |
-| `src/hw/maxwell_draw.c` | Software rasterizer + Maxwell shader interpreter (vertex/fragment) |
+| `src/hw/maxwell_draw.c` | Software rasterizer + Maxwell shader interpreter (vertex, geometry and fragment) |
 | `src/hw/surface.c` | Block-linear tiling / swizzle math |
 | `src/hw/display.c` | SDL window + framebuffer presentation + input |
 | `src/boot/loader_probe.c` | Host-as-loader HLE: runs qlaunch/Starter via real guest kernel SVCs; services (vi, nv, hid, audren, pl:u fonts, fsp-srv, set:sys, …) |
@@ -45,7 +45,7 @@ build/switchos_emu \
 Add `--headless` to run without a window.
 
 ### Window controls
-`F1` attach/detach virtual Joy-Con · arrow keys = D-pad · `Return` = A · `Backspace` = B · `Esc` quit
+Use the arrow keys to move the selection, `Return` or keypad `Enter` to select (A), and `Backspace` to go back (B). Press `F1` to attach or detach the virtual Joy-Con, `Home` or `H` for the HOME button, and `Esc` to quit. Click the emulator window to tap the guest touchscreen.
 
 ### Diagnostic environment variables
 | Var | Effect |
@@ -55,7 +55,7 @@ Add `--headless` to run without a window.
 | `SWITCHOS_NO_GPU_OPT` | Force the strict per-pixel reference rasterizer (no fast paths) — for correctness A/B testing |
 | `SWITCHOS_TRACE_SHADERS` / `SWITCHOS_TRACE_SHADER_OUTPUT` / `SWITCHOS_TRACE_VERTEX` | Shader / draw-output / vertex tracing |
 | `SWITCHOS_TRACE_TEXTURE` | Log unsupported texture formats |
-| `SWITCHOS_TRACE_GEOM` | Disassemble skipped geometry shaders |
+| `SWITCHOS_PROFILE_FPS` | Report submitted guest frames per second and time spent in GPU emulation, framebuffer conversion and presentation |
 | `SWITCHOS_CAPTURE_FRAME=path.bmp` `SWITCHOS_CAPTURE_FRAME_AT=N` | Capture a frame to a BMP |
 
 ## Current status
@@ -65,6 +65,7 @@ Cyrillic, Japanese, and — after the multi-font fix — Simplified/Traditional 
 Korean), panels, separators, page-indicator dots, and the Ⓐ button prompt. Draw-call
 counters show **zero** rasterizer draw failures on this screen.
 
-**Known gap:** the blue selection cursor (and other rounded-border UI) is produced by a
-**geometry shader**, which the GPU command processor currently skips — so that geometry is
-dropped. Implementing the geometry-shader stage is the next milestone.
+The geometry stage emits the language selection outline, and the texture sampler
+decodes its ASTC 4×4 texture. The graphics tests cover geometry output and ASTC
+sampling. The language screen remains below the 60 FPS target in the software
+renderer.

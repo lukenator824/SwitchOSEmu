@@ -31,6 +31,10 @@ const char *maxwell_draw_triangles(const u32 *registers, u32 vertex_count, bool 
                                    const MaxwellConstantBuffer constants[5][32],
                                    MaxwellMemory memory, void *context, u64 *shader_fault, bool parallel);
 
+/* Texture change detection is memoized within a submission; these keep it exact. */
+void maxwell_draw_note_write(u64 address, u64 size);
+void maxwell_draw_new_submission(void);
+
 bool maxwell_execute(MaxwellChannel *channel, const u32 *words, size_t count,
                      MaxwellMemory memory, void *context);
 bool maxwell_finish(MaxwellChannel *channel, MaxwellMemory memory, void *context);

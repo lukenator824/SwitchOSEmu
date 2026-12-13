@@ -1,5 +1,8 @@
 #include "maxwell.h"
 #include "surface.h"
+#include "astc_block.h"
+#include "metal_gpu.h"
+#include <stdarg.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +49,7 @@ typedef struct {
     u32 width, height, pitch, layers;
     u64 layer_stride;
     unsigned format, bytes, block_height, source[4], wrap[2];
-    bool linear_layout, linear_filter, normalized, srgb;
+    bool linear_layout, linear_min_filter, linear_mag_filter, normalized, srgb;
     bool constant;
     float rgba[4], border[4];
 } Texture;
@@ -150,17 +153,36 @@ static bool load_shader(Shader *shader, MaxwellMemory memory, void *context, u64
        instruction bundle describes scheduling, which is implicit on the CPU. */
     shader->count = 0;
     shader->may_discard = false;
+    unsigned last_target = 0, buffered_end = 0;
     memset(shader->literal_valid,0,sizeof(shader->literal_valid));
     for (unsigned word = 0; word < SHADER_WORD_LIMIT; ++word) {
         if ((word & 3) == 0) {
             shader->words[shader->count++] = 0;
             continue;
         }
-        u64 op;
-        if (!memory(context,address+80+word*8,(u8 *)&op,sizeof(op),false)) return false;
-        shader->words[shader->count++] = op;
+        if (word >= buffered_end) {
+            unsigned words = SHADER_WORD_LIMIT - word;
+            if (words > 32) words = 32;
+            u64 start = address + 80 + word*8;
+            if (!memory(context,start,(u8 *)(shader->words+word),words*8,false)) {
+                /* The last instruction can end at a mapping boundary. */
+                words = 1;
+                if (!memory(context,start,(u8 *)(shader->words+word),8,false)) return false;
+            }
+            buffered_end = word + words;
+        }
+        u64 op = shader->words[shader->count++];
         if ((op & 0xfff0000000000000ULL) == 0xe330000000000000ULL) shader->may_discard = true;
-        if (op == 0xe30000000007000fULL) return true;
+        /* A forward branch can target a second basic block after an EXIT. */
+        u64 instruction = op & 0xfff0000000000000ULL;
+        if (instruction == 0xe240000000000000ULL || instruction == 0xe290000000000000ULL ||
+            instruction == 0xe2a0000000000000ULL) {
+            unsigned distance = (op >> 20) & 0xffffff;
+            unsigned target = word + 1 + distance / 8;
+            if (!(distance & 7) && target < SHADER_WORD_LIMIT && target > last_target)
+                last_target = target;
+        }
+        if (op == 0xe30000000007000fULL && word >= last_target) return true;
     }
     return false;
 }
@@ -213,14 +235,39 @@ static float decode_bc4(const u8 block[8], unsigned x, unsigned y) {
     return ((6-index)*block[0] + (index-1)*block[1]) / (5*255.0f);
 }
 
-static void decode_texel(const Texture *texture, const u8 block[16], bool compressed,
+/* BC1, BC2 and BC3 share RGB565 endpoints and two-bit color selectors. */
+static void decode_bc_color(const u8 *block, unsigned x, unsigned y,
+                            unsigned format, float rgba[4]) {
+    const u8 *color = block + (format == 0x24 ? 0 : 8);
+    unsigned first = color[0] | (unsigned)color[1] << 8;
+    unsigned second = color[2] | (unsigned)color[3] << 8;
+    unsigned index = (color[4+y] >> (2*x)) & 3;
+    bool four = format != 0x24 || first > second;
+    const unsigned shifts[] = {11,5,0};
+    const unsigned masks[] = {31,63,31};
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned a = (first >> shifts[i]) & masks[i], b = (second >> shifts[i]) & masks[i];
+        a = masks[i] == 63 ? (a<<2)|(a>>4) : (a<<3)|(a>>2);
+        b = masks[i] == 63 ? (b<<2)|(b>>4) : (b<<3)|(b>>2);
+        unsigned value = index == 0 ? a : index == 1 ? b :
+            four ? ((4-index)*a+(index-1)*b)/3 : index == 2 ? (a+b)/2 : 0;
+        rgba[i] = value/255.0f;
+    }
+    if (format == 0x25) rgba[3] = ((block[2*y+x/2] >> (4*(x&1))) & 15)/15.0f;
+    else if (format == 0x26) rgba[3] = decode_bc4(block,x,y);
+    else rgba[3] = four || index != 3 ? 1.0f : 0.0f;
+}
+
+static void decode_texel(const Texture *texture, const u8 *block, bool compressed,
                          unsigned x, unsigned y, float rgba[4]) {
     float source[8] = {0,0,0,0,0,1,0,1};
-    if (compressed) {
+    if (compressed && texture->format <= 0x26) {
+        decode_bc_color(block,x&3,y&3,texture->format,source+2);
+    } else if (compressed) {
         source[2] = decode_bc4(block,x&3,y&3);
         if (texture->format == 0x28) source[3] = decode_bc4(block+8,x&3,y&3);
     } else {
-        unsigned components = texture->format == 0x07 ? 3 : texture->bytes;
+        unsigned components = texture->format == 0x07 ? 3 : texture->format == 0x40 ? 4 : texture->bytes;
         for (unsigned i = 0; i < components; ++i)
             source[i+2] = block[i] / 255.0f;
     }
@@ -233,13 +280,20 @@ static void decode_texel(const Texture *texture, const u8 block[16], bool compre
 
 static bool read_texels(const Texture *texture, u32 x, u32 y, u32 layer, float rgba[][4], unsigned count,
                         MaxwellMemory memory, void *context) {
-    bool compressed = texture->format == 0x27 || texture->format == 0x28;
+    bool compressed = texture->format >= 0x24;
     u32 col = (compressed ? x/4 : x) * texture->bytes;
     u32 row = compressed ? y/4 : y;
     u64 offset = texture->linear_layout ? (u64)row*texture->pitch+col :
         surface_block_linear_offset(col,row,texture->pitch,texture->block_height);
     u8 block[16];
     if (!memory(context,texture->address+layer*texture->layer_stride+offset,block,texture->bytes,false)) return false;
+    if (texture->format == 0x40) {
+        u8 pixels[16][4];
+        if (!astc_decode_block(block,pixels)) return false;
+        for (unsigned i = 0; i < count; ++i)
+            decode_texel(texture,pixels[i],false,0,0,rgba[i]);
+        return true;
+    }
     for (unsigned i = 0; i < count; ++i)
         decode_texel(texture,block,compressed,(x+i)&3,(y+i/4)&3,rgba[i]);
     return true;
@@ -250,7 +304,7 @@ typedef float Texel[4];
 static const Texel *cached_texels(TextureSet *textures, unsigned binding, u32 x, u32 y, u32 layer,
                                   MaxwellMemory memory, void *context) {
     const Texture *texture = &textures->bindings[binding].texture;
-    bool compressed = texture->format == 0x27 || texture->format == 0x28;
+    bool compressed = texture->format >= 0x24;
     u32 col = compressed ? x >> 2 : x, row = compressed ? y >> 2 : y;
     unsigned index = (col + row*29 + binding*41 + layer*61) %
         (sizeof(textures->texel_cache)/sizeof(textures->texel_cache[0]));
@@ -283,13 +337,18 @@ static bool load_texture(Texture *texture, u32 handle, const u32 *reg,
         !memory(context,gpu_address(header[0],header[1])+32ULL*tic_index,(u8 *)tic,sizeof(tic),false) ||
         !memory(context,gpu_address(sampler[0],sampler[1])+32ULL*tsc_index,(u8 *)tsc,sizeof(tsc),false))
         return false;
+    bool trace_tex = getenv("SWITCHOS_TRACE_TEXTURE") || getenv("SWITCHOS_TRACE_SHADERS");
+#define TEX_REJECT(reason) do { if (trace_tex) \
+        fprintf(stderr,"[GPU] texture rejected (%s) tic=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x tsc=%08x,%08x\n", \
+                (reason), tic[0],tic[1],tic[2],tic[3],tic[4],tic[5],tic[6],tic[7], tsc[0],tsc[1]); \
+        return false; } while (0)
     unsigned layout = (tic[2] >> 21) & 7, type = (tic[4] >> 23) & 15;
     bool array = type == 5;
     if ((type != 1 && type != 7 && !array) || (layout != 2 && layout != 3) ||
         (!array && (tic[5] & 0x3fff0000)) ||
         (array && (layout != 3 || (tic[3] >> 28) || (tic[2] & 0xe01f0000) || (tic[4] & 0x70000))) ||
         (tic[7] & 0xff) || ((tic[3] >> 28) && type != 7 && ((tsc[1] >> 6) & 3) != 1) ||
-        (tsc[0] & 0x200) || (tsc[1] & 0xc00)) return false;
+        (tsc[0] & 0x200) || (tsc[1] & 0xc00)) TEX_REJECT("header-validity");
     texture->linear_layout = layout == 2;
     texture->address = gpu_address(tic[2],tic[1] & (layout == 2 ? ~31u : ~511u));
     texture->width = (tic[4] & 0xffff) + 1;
@@ -297,49 +356,51 @@ static bool load_texture(Texture *texture, u32 handle, const u32 *reg,
     texture->normalized = (tic[5] >> 31) != 0;
     texture->srgb = (tic[4] & 0x400000) != 0;
     texture->block_height = (tic[3] >> 3) & 7;
-    if (!texture->linear_layout && ((tic[3] & 0x1fc7) || texture->block_height > 5)) return false;
-    if (tic[0] & 0x80000000) return false;
+    if (!texture->linear_layout && ((tic[3] & 0x1fc7) || texture->block_height > 5)) TEX_REJECT("block-layout");
+    if (tic[0] & 0x80000000) TEX_REJECT("format-msb");
     texture->format = tic[0] & 127;
     switch (texture->format) {
         case 0x07: case 0x08: texture->bytes = 4; break;
         case 0x18: texture->bytes = 2; break;
         case 0x1d: texture->bytes = 1; break;
-        case 0x27: texture->bytes = 8; break;
-        case 0x28: texture->bytes = 16; break;
+        case 0x24: case 0x27: texture->bytes = 8; break;
+        case 0x25: case 0x26: case 0x28: case 0x40: texture->bytes = 16; break;
         default:
-            if (getenv("SWITCHOS_TRACE_SHADERS") || getenv("SWITCHOS_TRACE_TEXTURE"))
+            if (trace_tex)
                 fprintf(stderr, "[GPU] Unsupported texture format: 0x%02x\n", texture->format);
             return false;
     }
     for (unsigned i = 0; i < 4; ++i) {
-        if (((tic[0] >> (7+i*3)) & 7) != 2) return false;
+        if (((tic[0] >> (7+i*3)) & 7) != 2) TEX_REJECT("component-type");
         unsigned swizzle = (tic[0] >> (19+i*3)) & 7;
-        if (swizzle == 1 || swizzle == 6) return false;
+        if (swizzle == 1 || swizzle == 6) TEX_REJECT("swizzle");
         texture->source[i] = swizzle;
         texture->border[i] = as_float(tsc[4+i]);
     }
-    u32 texels_per_row = texture->format >= 0x27 ? (texture->width+3)/4 : texture->width;
+    u32 texels_per_row = texture->format >= 0x24 ? (texture->width+3)/4 : texture->width;
     u32 row_bytes = texels_per_row*texture->bytes;
     texture->pitch = texture->linear_layout ? (tic[3] & 0xffff) * 32 : (row_bytes+63) & ~63u;
-    if (texture->pitch < row_bytes) return false;
+    if (texture->pitch < row_bytes) TEX_REJECT("pitch");
     texture->layers = array ? ((tic[5] >> 16) & 0x3fff) + 1 : 1;
     if (array) {
-        u32 rows = texture->format >= 0x27 ? (texture->height+3)/4 : texture->height;
+        u32 rows = texture->format >= 0x24 ? (texture->height+3)/4 : texture->height;
         u32 block_rows = 8u << texture->block_height;
         texture->layer_stride = ((rows+block_rows-1) & ~(block_rows-1)) * (u64)texture->pitch;
     }
     unsigned mag = tsc[1] & 7, min = (tsc[1] >> 4) & 3;
-    if (mag != min || (mag != 1 && mag != 2)) return false;
-    texture->linear_filter = mag == 2;
+    if ((mag != 1 && mag != 2) || (min != 1 && min != 2)) TEX_REJECT("filter");
+    texture->linear_mag_filter = mag == 2;
+    texture->linear_min_filter = min == 2;
     for (unsigned i = 0; i < 2; ++i) {
         texture->wrap[i] = (tsc[0] >> (i*3)) & 7;
-        if (texture->wrap[i] > 3) return false;
+        if (texture->wrap[i] > 3) TEX_REJECT("wrap");
     }
     if (texture->layers == 1 && texture->width == 1 && texture->height == 1 && texture->wrap[0] != 3 && texture->wrap[1] != 3) {
         if (!read_texels(texture,0,0,0,&texture->rgba,1,memory,context)) return false;
         texture->constant = true;
     }
     return true;
+#undef TEX_REJECT
 }
 
 static bool wrap_texel(int *index, int size, unsigned mode) {
@@ -383,7 +444,8 @@ static bool sample_texture(TextureSet *textures, u32 offset, float u, float v, u
     const int size[] = {(int)texture->width,(int)texture->height};
     int base[2];
     float fraction[2];
-    unsigned steps = texture->linear_filter ? 2 : 1;
+    /* The scalar fallback has no fragment derivatives and samples level zero. */
+    unsigned steps = texture->linear_mag_filter ? 2 : 1;
     for (unsigned i = 0; i < 2; ++i) {
         float coord = texture->normalized ? coords[i] * size[i] : coords[i];
         if (!isfinite(coord)) return false;
@@ -393,7 +455,7 @@ static bool sample_texture(TextureSet *textures, u32 offset, float u, float v, u
             if (!(coord >= 0 && coord < period)) coord = fmodf(coord,period);
         }
         else coord = fmaxf(-2.0f,fminf(coord,(float)size[i]+2));
-        coord -= texture->linear_filter ? 0.5f : 0.0f;
+        coord -= texture->linear_mag_filter ? 0.5f : 0.0f;
         base[i] = (int)floorf(coord);
         fraction[i] = steps == 1 ? 0.0f : coord - base[i];
     }
@@ -404,7 +466,7 @@ static bool sample_texture(TextureSet *textures, u32 offset, float u, float v, u
         x_valid[i] = wrap_texel(&x[i],size[0],texture->wrap[0]);
         y_valid[i] = wrap_texel(&y[i],size[1],texture->wrap[1]);
     }
-    if (steps == 2 && texture->format >= 0x27 && x_valid[0] && y_valid[0] &&
+    if (steps == 2 && texture->format >= 0x24 && x_valid[0] && y_valid[0] &&
         x_valid[1] && y_valid[1] && x[1] == x[0]+1 && y[1] == y[0]+1 &&
         (x[0] & 3) != 3 && (y[0] & 3) != 3) {
         const Texel *texel = cached_texels(textures,binding,x[0],y[0],layer,memory,context);
@@ -448,8 +510,40 @@ typedef struct {
     bool cut_pending;
 } GeometryExec;
 
+static s64 video_operand(u32 value, unsigned selector, bool literal) {
+    unsigned kind = selector & 7;
+    if (!literal && kind < 4) {
+        u32 byte = (value >> (kind*8)) & 0xff;
+        return selector & 8 ? (s64)(s8)byte : (s64)byte;
+    }
+    if (literal || kind < 6) {
+        u32 half = literal ? value : (value >> ((kind & 1)*16)) & 0xffff;
+        return selector & 8 ? (s64)(s16)half : (s64)half;
+    }
+    return selector & 8 ? (s64)(s32)value : (s64)value;
+}
+
+/* Unbound float components receive (0, 0, 0, 1), including attributes
+   that supply fewer than four components. Fetch each ALD's own stream. */
+static bool load_vertex_attribute(const u32 *reg, unsigned slot, u32 index,
+                                  u32 values[4], MaxwellMemory memory, void *context) {
+    u32 attr = reg[METHOD(0x1160) + slot];
+    unsigned format = (attr >> 21) & 63;
+    unsigned bytes = format == 1 ? 16 : format == 2 ? 12 :
+                     format == 4 ? 8 : format == 0x12 ? 4 : 0;
+    const u32 *stream = reg + METHOD(0x1c00) + (attr & 31)*4;
+    u32 stride = stream[0] & 4095, offset = (attr >> 7) & 16383;
+    values[0] = values[1] = values[2] = 0;
+    values[3] = 0x3f800000;
+    if (attr & 64) return true;
+    if (!bytes || ((attr >> 27) & 7) != 7 || !(stream[0] & 4096) ||
+        offset + bytes > stride) return false;
+    return memory(context,gpu_address(stream[1],stream[2])+(u64)index*stride+offset,
+                  (u8 *)values,bytes,false);
+}
+
 /* The fragment output is R0-R3. Vertex output includes the first user varying. */
-static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex_index, u32 instance,
+static bool execute_shader(Shader *shader, bool vertex_stage, u32 vertex_index, u32 instance,
                            u32 output[4], u64 *unsupported, const MaxwellConstantBuffer *constants,
                            MaxwellMemory memory, void *context, ScreenVertex *vertex,
                            const FragmentInput *fragment, const u32 *reg, TextureSet *textures,
@@ -457,6 +551,8 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
     u32 r[256] = {0};
     bool predicates[8] = { [7] = true };
     bool carry = false, varying_carry = false;
+    unsigned cc_relation = 0;
+    bool varying_cc = false;
     /* Track dependence on interpolation only during draw preflight. Fall back
        to per-fragment execution if varying data can change control flow. */
     bool varying[256], varying_predicate[8];
@@ -507,18 +603,36 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             i = sync_targets[--sync_depth];
             continue;
         }
-        if ((op & 0xfffffffffff0ffffULL) == 0xe34000000000000fULL) {
+        if ((op & 0xfffffffffff0ffe0ULL) == 0xe340000000000000ULL) {
+            unsigned condition = op & 31;
+            if (condition != 15) {
+                if (condition > 15 || !cc_relation) return false;
+                if (uniform_output && varying_cc) {
+                    shader->varying_control = true;
+                    *uniform_output = false;
+                }
+                if (!(condition & cc_relation)) continue;
+            }
             if (!break_depth) return false;
             i = break_targets[--break_depth];
             while (sync_depth && sync_targets[sync_depth-1] <= i) --sync_depth;
             continue;
         }
-        if ((op & 0xfffffffffff00000ULL) == 0x5080000000800000ULL ||
-            (op & 0xfffffffffff00000ULL) == 0x5080000000300000ULL ||
-            (op & 0xfffffffffff00000ULL) == 0x5080000000200000ULL) {
-            float x = as_float(r[a]);
-            unsigned function = (op >> 20) & 15;
-            float value = function == 8 ? sqrtf(x) : function == 3 ? log2f(x) : exp2f(x);
+        if ((op & 0xfff8000000000000ULL) == 0x5080000000000000ULL) {
+            float x = as_float(r[a]), value;
+            if (op & (1ULL << 46)) x = fabsf(x);
+            if (op & (1ULL << 48)) x = -x;
+            switch ((op >> 20) & 15) {
+                case 0: value = cosf(x); break;
+                case 1: value = sinf(x); break;
+                case 2: value = exp2f(x); break;
+                case 3: value = log2f(x); break;
+                case 4: value = 1.0f/x; break;
+                case 5: value = 1.0f/sqrtf(x); break;
+                case 8: value = sqrtf(x); break;
+                default: return false;
+            }
+            if (op & (1ULL << 50)) value = fminf(1.0f,fmaxf(0.0f,value));
             if (dst != 255) r[dst] = float_bits(value);
             if (uniform_output && dst != 255) varying[dst] = varying[a];
             continue;
@@ -530,10 +644,10 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             return true;
         }
         if ((op & 0xfffffffffff0ffffULL) == 0xe30000000000000fULL) {
-            if (!vertex_input) memcpy(output,r,4*sizeof(u32));
+            if (!vertex_stage) memcpy(output,r,4*sizeof(u32));
             if (uniform_output && (varying[0] || varying[1] || varying[2] || varying[3]))
                 *uniform_output = false;
-            bool complete = !vertex_input || positions == 15;
+            bool complete = !vertex_stage || positions == 15;
             if (complete) *unsupported = 0;
             return complete;
         }
@@ -554,6 +668,20 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             if (uniform_output && dst != 255) varying[dst] = false;
             continue;
         }
+        if ((op & 0xfc00000000000000ULL) == 0x0800000000000000ULL) {
+            /* FADD32I with a full-width floating-point literal. */
+            if (op & (1ULL << 52)) return false;
+            float x = as_float(r[a]), y = as_float((u32)(op >> 20));
+            if (op & (1ULL << 54)) x = fabsf(x);
+            if (op & (1ULL << 57)) y = fabsf(y);
+            if (op & (1ULL << 56)) x = -x;
+            if (op & (1ULL << 53)) y = -y;
+            float result = (op & (1ULL << 55)) ?
+                           flush_subnormal(flush_subnormal(x) + flush_subnormal(y)) : x + y;
+            if (dst != 255) r[dst] = float_bits(result);
+            if (uniform_output && dst != 255) varying[dst] = varying[a];
+            continue;
+        }
         if ((op & 0xff00000000000000ULL) == 0x1e00000000000000ULL) {
             if (op & 0x0050000000000000ULL) return false;
             float x = as_float(r[a]), y = as_float((u32)(op >> 20));
@@ -568,30 +696,49 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
         u64 compare_opcode = op & 0xfff0000000000000ULL;
         bool fsetp_immediate = (op & 0xfef0000000000000ULL) == 0x36b0000000000000ULL;
         bool isetp_immediate = (op & 0xfef0000000000000ULL) == 0x3660000000000000ULL;
+        bool fset_immediate = (op & 0xfe00000000000000ULL) == 0x3000000000000000ULL;
+        bool fset = (op >> 56) == 0x58 || (op >> 56) == 0x48 || fset_immediate;
+        bool iset_immediate = (op & 0xfef0000000000000ULL) == 0x3650000000000000ULL;
+        bool iset = compare_opcode == 0x4b50000000000000ULL ||
+                    compare_opcode == 0x5b50000000000000ULL || iset_immediate;
         bool compare_float = compare_opcode == 0x4bb0000000000000ULL ||
-                             compare_opcode == 0x5bb0000000000000ULL || fsetp_immediate;
+                             compare_opcode == 0x5bb0000000000000ULL || fsetp_immediate || fset;
         bool compare_int = compare_opcode == 0x4b60000000000000ULL ||
-                           compare_opcode == 0x5b60000000000000ULL || isetp_immediate;
-        if (compare_float || compare_int) {
-            bool register_rhs = (op >> 60) == 5;
+                           compare_opcode == 0x5b60000000000000ULL || isetp_immediate || iset;
+        bool compare_subword = opcode == 0x50f0000000000000ULL;
+        if (compare_float || compare_int || compare_subword) {
+            bool register_rhs = compare_subword ? (op & (1ULL << 50)) != 0 : (op >> 60) == 5;
             u32 rhs = r[b];
             if ((op >> 60) == 4 && !read_constant(shader,pc,constants,op,&rhs,memory,context)) return false;
-            if (fsetp_immediate)
+            if (fsetp_immediate || fset_immediate)
                 rhs = ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u);
-            if (isetp_immediate) {
+            if (isetp_immediate || iset_immediate) {
                 rhs = (op >> 20) & 0x7ffff;
                 if (op & (1ULL << 56)) rhs |= 0xfff80000;
             }
             bool cmp;
             if (compare_float) {
                 float x = as_float(r[a]), y = as_float(rhs);
-                if (op & (1ULL << 7)) x = fabsf(x);
+                if (op & (1ULL << (fset ? 54 : 7))) x = fabsf(x);
                 if (op & (1ULL << 44)) y = fabsf(y);
                 if (op & (1ULL << 43)) x = -x;
-                if (op & (1ULL << 6)) y = -y;
-                if (op & (1ULL << 47)) { x = flush_subnormal(x); y = flush_subnormal(y); }
+                if (op & (1ULL << (fset ? 53 : 6))) y = -y;
+                if (op & (1ULL << (fset ? 55 : 47))) {
+                    x = flush_subnormal(x);
+                    y = flush_subnormal(y);
+                }
                 unsigned relation = isnan(x) || isnan(y) ? 8 : x < y ? 1 : x == y ? 2 : 4;
                 cmp = ((op >> 48) & relation) != 0;
+            } else if (compare_subword) {
+                /* VSETP compares the selected integer elements. */
+                unsigned a_select = ((op >> 45) & 8) | ((op >> 36) & 7);
+                unsigned b_select = ((op >> 46) & 8) | ((op >> 28) & 7);
+                if ((a_select & 7) == 7 || (register_rhs && (b_select & 7) == 7)) return false;
+                s64 x = video_operand(r[a], a_select, false);
+                s64 y = video_operand(register_rhs ? rhs : (op >> 20) & 0xffff, b_select, !register_rhs);
+                unsigned relation = x < y ? 1 : x == y ? 2 : 4;
+                unsigned comparison = ((op >> 43) & 3) | ((op >> 45) & 4);
+                cmp = (comparison & relation) != 0;
             } else {
                 if (op & (1ULL << 43)) return false; /* Carry chaining. */
                 bool less = op & (1ULL << 48) ? (s32)r[a] < (s32)rhs : r[a] < rhs;
@@ -601,14 +748,28 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             unsigned combine = (op >> 45) & 3, source = (op >> 39) & 15;
             if (combine == 3) return false;
             bool input_pred = predicates[source & 7] != (source >= 8);
+            bool combined = combine == 0 ? cmp && input_pred :
+                            combine == 1 ? cmp || input_pred : cmp != input_pred;
+            bool depends = uniform_output && (varying[a] || varying_predicate[source & 7] ||
+                                              (register_rhs && varying[b]));
+            if (fset || iset) {
+                bool float_result = (op & (1ULL << (fset ? 52 : 44))) != 0;
+                u32 result = !combined ? 0 : float_result ? 0x3f800000 : UINT32_MAX;
+                if (op & (1ULL << 47)) {
+                    cc_relation = !result ? 2 : (s32)result < 0 ? 1 : 4;
+                    varying_cc = depends;
+                }
+                if (dst != 255) {
+                    r[dst] = result;
+                    if (uniform_output) varying[dst] = depends;
+                }
+                continue;
+            }
             unsigned p = (dst >> 3) & 7, q = dst & 7;
-            if (p != 7) predicates[p] = combine == 0 ? cmp && input_pred :
-                                        combine == 1 ? cmp || input_pred : cmp != input_pred;
+            if (p != 7) predicates[p] = combined;
             if (q != 7) predicates[q] = combine == 0 ? !cmp && input_pred :
                                         combine == 1 ? !cmp || input_pred : (!cmp) != input_pred;
             if (uniform_output) {
-                bool depends = varying[a] || varying_predicate[source & 7] ||
-                               (register_rhs && varying[b]);
                 if (p != 7) varying_predicate[p] = depends;
                 if (q != 7) varying_predicate[q] = depends;
             }
@@ -724,6 +885,19 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             if (uniform_output && dst != 255) varying[dst] = varying[b];
             continue;
         }
+        if ((op & 0xfef8000000000000ULL) == 0x36f0000000000000ULL) {
+            /* BFI inserts the low bits of A into the third source. */
+            if (op & (1ULL << 47)) return false;
+            unsigned c = (op >> 39) & 255;
+            unsigned offset = b, bits = (op >> 28) & 255;
+            if (offset >= 32) bits = 0;
+            else if (bits > 32-offset) bits = 32-offset;
+            u32 mask = bits ? (UINT32_MAX >> (32-bits)) << offset : 0;
+            u32 inserted = bits ? r[a] << offset : 0;
+            if (dst != 255) r[dst] = (r[c] & ~mask) | (inserted & mask);
+            if (uniform_output && dst != 255) varying[dst] = varying[a] || varying[c];
+            continue;
+        }
         if ((op & 0xffffff8000000000ULL) == 0x3800000000000000ULL) {
             /* BFE.U32, immediate position and width. */
             unsigned position = b, length = (op >> 28) & 255;
@@ -734,20 +908,38 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             if (uniform_output && dst != 255) varying[dst] = varying[a];
             continue;
         }
+        if (compare_opcode == 0x5cc0000000000000ULL) {
+            /* IADD3 with three full-width registers and no carry chaining. */
+            if (op & 0x0001800000000000ULL || op & (63ULL << 31)) return false;
+            unsigned c = (op >> 39) & 255;
+            u32 x = r[a], y = r[b], z = r[c];
+            if (op & (1ULL << 51)) x = 0u-x;
+            if (op & (1ULL << 50)) y = 0u-y;
+            if (op & (1ULL << 49)) z = 0u-z;
+            if (dst != 255) r[dst] = x+y+z;
+            if (uniform_output && dst != 255) varying[dst] = varying[a] || varying[b] || varying[c];
+            continue;
+        }
         if ((op & 0xfff0000000000000ULL) == 0x1c00000000000000ULL) {
             if (dst != 255) r[dst] = r[a] + (u32)(op >> 20);
             if (uniform_output && dst != 255) varying[dst] = varying[a];
+            continue;
+        }
+        if ((op & 0xfef0000000000000ULL) == 0x3640000000000000ULL) {
+            /* ICMP selects a value by comparing the third operand with zero. */
+            unsigned c = (op >> 39) & 255;
+            u32 literal = (op >> 20) & 0x7ffff;
+            if (op & (1ULL << 56)) literal |= 0xfff80000;
+            bool negative = (op & (1ULL << 48)) && (s32)r[c] < 0;
+            unsigned relation = !r[c] ? 2 : negative ? 1 : 4;
+            if (dst != 255) r[dst] = ((op >> 49) & relation) ? r[a] : literal;
+            if (uniform_output && dst != 255) varying[dst] = varying[a] || varying[c];
             continue;
         }
         if ((op & 0xffffff8000000000ULL) == 0x3820038000000000ULL) {
             /* IMNMX.U32 minimum selected by PT. */
             u32 limit = (op >> 20) & 0x7ffff;
             if (dst != 255) r[dst] = r[a] < limit ? r[a] : limit;
-            if (uniform_output && dst != 255) varying[dst] = varying[a];
-            continue;
-        }
-        if ((op & 0xfffffffffff00000ULL) == 0x5080000000400000ULL) {
-            if (dst != 255) r[dst] = float_bits(1.0f/as_float(r[a]));
             if (uniform_output && dst != 255) varying[dst] = varying[a];
             continue;
         }
@@ -812,18 +1004,21 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             }
             continue;
         }
-        bool multiply = opcode == 0x4c68000000000000ULL || opcode == 0x5c68000000000000ULL;
+        bool multiply = opcode == 0x4c68000000000000ULL || opcode == 0x5c68000000000000ULL ||
+                        (opcode & 0xfef8000000000000ULL) == 0x3868000000000000ULL;
         bool add = opcode == 0x4c58000000000000ULL || opcode == 0x5c58000000000000ULL ||
                    (opcode & 0xfef8000000000000ULL) == 0x3858000000000000ULL;
         bool minmax = opcode == 0x5c60000000000000ULL || opcode == 0x4c60000000000000ULL ||
                       (opcode & 0xfef8000000000000ULL) == 0x3860000000000000ULL;
         bool register_fma = (op & 0xff80000000000000ULL) == 0x5980000000000000ULL;
+        bool immediate_fma = (op & 0xfe80000000000000ULL) == 0x3280000000000000ULL;
         bool fma = (op & 0xff80000000000000ULL) == 0x4980000000000000ULL ||
-                   (op & 0xff80000000000000ULL) == 0x5180000000000000ULL || register_fma;
+                   (op & 0xff80000000000000ULL) == 0x5180000000000000ULL || register_fma || immediate_fma;
         if (multiply || add || fma || minmax) {
             u64 modifiers = op & 0x007fff8000000000ULL;
             bool ftz;
             bool round_to_zero = false;
+            int product_scale = 0;
             u32 operand;
             float x = as_float(r[a]), y, z = 0;
             if (fma) {
@@ -831,6 +1026,8 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 if (register_fma) {
                     if (op & 0x0000007ff0000000ULL) return false;
                     operand = r[b];
+                } else if (immediate_fma) {
+                    operand = ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u);
                 } else if (!read_constant(shader,pc,constants,op,&operand,memory,context)) {
                     return false;
                 }
@@ -860,7 +1057,9 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 y = as_float(operand);
                 ftz = (op & (1ULL << 44)) != 0;
                 if (multiply) {
-                    if (op & 0x00002e0000000000ULL) return false;
+                    unsigned scale = (op >> 41) & 7;
+                    if ((op & (1ULL << 45)) || scale == 7 || (scale && round_to_zero)) return false;
+                    product_scale = scale < 4 ? -(int)scale : 7-(int)scale;
                     if (op & (1ULL << 48)) y = -y;
                 } else {
                     if (op & (1ULL << 46)) x = fabsf(x);
@@ -884,7 +1083,8 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 }
                 value = min ? fminf(x,y) : fmaxf(x,y);
             } else {
-                value = fma ? fmaf(x,y,z) : multiply ? x*y : x+y;
+                if (product_scale) value = (float)ldexp((double)x*y,product_scale);
+                else value = fma ? fmaf(x,y,z) : multiply ? x*y : x+y;
             }
             if (round_to_zero) value = round_product_toward_zero(value,x,y);
             if (ftz) value = flush_subnormal(value);
@@ -898,7 +1098,7 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             }
             continue;
         }
-        if (!vertex_input &&
+        if (!vertex_stage &&
             ((op & 0xffffffc00fffff00ULL) == 0xe003ff800ff7ff00ULL ||
              (op & 0xffffffc0000fff00ULL) == 0xe043ff800007ff00ULL)) {
             /* Center-sampled IPA, either passing the interpolant or multiplying it by Rb. */
@@ -919,7 +1119,7 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
         }
         u64 texture_opcode = op & 0xfffc000000000000ULL;
         bool array_sample = texture_opcode == 0xd8f0000000000000ULL;
-        if (!vertex_input && (array_sample || texture_opcode == 0xd830000000000000ULL)) {
+        if (!vertex_stage && (array_sample || texture_opcode == 0xd830000000000000ULL)) {
             /* 2D arrays take the layer before U in the first source register pair. */
             unsigned other = (op >> 28) & 255;
             u32 offset = ((op >> 36) & 0x1fff) * 4;
@@ -940,7 +1140,7 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
             }
             continue;
         }
-        if (vertex_input && a == 255 && ((op >> 39) & 255) == 255 &&
+        if (vertex_stage && a == 255 && ((op >> 39) & 255) == 255 &&
             !(op & 0x0000000180000000ULL) &&
             (opcode == 0xefd8000000000000ULL || opcode == 0xeff0000000000000ULL)) {
             unsigned attribute = (op >> 20) & 1023;
@@ -953,8 +1153,20 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 continue;
             }
             bool varying = store && attribute >= VARYING_BASE && attribute < VARYING_BASE + VARYING_COMPONENTS*4;
-            unsigned base = varying ? VARYING_BASE : store ? 0x70 : 0x80;
-            if (attribute < base || (attribute - base) % 4 ||
+            if (!store && attribute >= 0x80 && attribute < 0x280 && !(attribute & 3)) {
+                unsigned component = (attribute - 0x80)/4;
+                for (unsigned j = 0; j < lanes;) {
+                    if (component >= 128 || dst + lanes > 255) return false;
+                    u32 values[4];
+                    if (!load_vertex_attribute(reg,component/4,vertex_index,values,memory,context))
+                        return false;
+                    do { r[dst+j++] = values[component++ & 3]; }
+                    while (j < lanes && (component & 3));
+                }
+                continue;
+            }
+            unsigned base = varying ? VARYING_BASE : 0x70;
+            if (!store || attribute < base || (attribute - base) % 4 ||
                 (attribute - base) / 4 + lanes > (varying ? VARYING_COMPONENTS : 4) ||
                 dst + lanes > 255) return false;
             unsigned component = (attribute - base) / 4;
@@ -962,11 +1174,9 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 if (varying) {
                     vertex->varying[component+j] = r[dst+j];
                     vertex->varying_mask |= 1u << (component+j);
-                } else if (store) {
+                } else {
                     output[component+j] = r[dst+j];
                     positions |= 1u << (component+j);
-                } else {
-                    r[dst+j] = vertex_input[component+j];
                 }
             }
             continue;
@@ -975,6 +1185,20 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
            the earlier strict handler misses. Safe for every shader stage. */
         if ((op & 0xfff0000000000000ULL) == 0x0100000000000000ULL) {
             if (dst != 255) r[dst] = (u32)(op >> 20);
+            continue;
+        }
+        /* RRO reduction is deferred to the host transcendental. */
+        if (opcode == 0x5c90000000000000ULL || opcode == 0x4c90000000000000ULL ||
+            (opcode & 0xfef8000000000000ULL) == 0x3890000000000000ULL) {
+            u32 bits = r[b];
+            if ((op >> 60) == 4 && !read_constant(shader,pc,constants,op,&bits,memory,context)) return false;
+            if ((op >> 60) == 3) bits = ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u);
+            if (op & (1ULL << 49)) bits &= 0x7fffffff;
+            if (op & (1ULL << 45)) bits ^= 0x80000000;
+            if (dst != 255) {
+                r[dst] = bits;
+                if (uniform_output) varying[dst] = (op >> 60) == 5 && varying[b];
+            }
             continue;
         }
         if (geo) {
@@ -1015,7 +1239,7 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 continue;
             }
             if (geo_op == 0xfbe0000000000000ULL) { /* OUT.R: emit vertex / cut strip */
-                bool emit = (op >> 55) & 1, cut = (op >> 56) & 1;
+                bool emit = (op >> 39) & 1, cut = (op >> 40) & 1;
                 if (emit && geo->out_count < geo->out_max) {
                     unsigned n = geo->out_count++;
                     for (unsigned c = 0; c < 4; ++c) geo->out[n].pos[c] = as_float(geo->attr[0x70/4 + c]);
@@ -1027,13 +1251,23 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
                 if (cut) geo->cut_pending = true;
                 continue;
             }
-            if ((op & 0xfff8000000000000ULL) == 0xf0c8000000000000ULL) { /* S2R: special register */
-                if (dst != 255) r[dst] = 0; /* InvocationId / primitive index = 0 (single invocation) */
+            if (geo_op == 0xf0c8000000000000ULL) {
+                /* InvocationInfo carries the input vertex count in byte two. */
+                unsigned special = (op >> 20) & 255;
+                if (special != 17 && special != 29) return false;
+                if (dst != 255) r[dst] = special == 29 ? geo->input_count << 16 : 0;
                 continue;
             }
-            if ((op & 0xff00000000000000ULL) == 0x5f00000000000000ULL) { /* VMAD: integer multiply-add (full-word) */
-                unsigned sa = (op >> 8) & 0xff, sb = (op >> 20) & 0xff, sc = (op >> 39) & 0xff;
-                if (dst != 255) r[dst] = r[sa]*r[sb] + r[sc];
+            if ((op & 0xff00000000000000ULL) == 0x5f00000000000000ULL) {
+                /* VMAD with an unscaled, unsaturated result and no carry flags. */
+                if (op & 0x00f8800000000000ULL) return false;
+                unsigned a_select = ((op >> 45) & 8) | ((op >> 36) & 7);
+                unsigned b_select = ((op >> 46) & 8) | ((op >> 28) & 7);
+                bool literal = !(op & (1ULL << 50));
+                if ((a_select & 7) == 7 || (!literal && (b_select & 7) == 7)) return false;
+                u32 x = (u32)video_operand(r[a], a_select, false);
+                u32 y = (u32)video_operand(literal ? (op >> 20) & 0xffff : r[b], b_select, literal);
+                if (dst != 255) r[dst] = x*y + r[(op >> 39) & 255];
                 continue;
             }
         }
@@ -1045,7 +1279,8 @@ static bool execute_shader(Shader *shader, const u32 vertex_input[4], u32 vertex
 /* Decode the common fragment instructions once per draw. Conditional
    instructions are only lowered when preflight proved their predicates
    independent of pixel inputs. Other shaders use the full interpreter. */
-typedef enum { F_CONST, F_MOV, F_IPA, F_RCP, F_TEXTURE, F_ADD, F_MUL, F_FMA, F_MIN, F_MAX } FragmentOpcode;
+typedef enum { F_CONST, F_MOV, F_IPA, F_RCP, F_TEXTURE, F_ADD, F_MUL, F_FMA, F_MIN, F_MAX,
+               F_U16, F_ARRAY_TEXTURE, F_COMPARE, F_PREDICATE, F_DISCARD, F_EXIT, F_FALLBACK } FragmentOpcode;
 enum {
     F_REG_B = 1, F_REG_C = 2, F_FTZ = 4, F_SAT = 8, F_RZ = 16,
     F_NEG_A = 32, F_NEG_B = 64, F_NEG_C = 128, F_ABS_A = 256, F_ABS_B = 512
@@ -1053,7 +1288,7 @@ enum {
 typedef struct {
     FragmentOpcode opcode;
     u16 flags;
-    u8 dst, a, b, c;
+    u8 dst, a, b, c, pred;
     u32 literal;
 } FragmentOp;
 typedef struct {
@@ -1061,17 +1296,44 @@ typedef struct {
     unsigned count, registers;
 } FragmentProgram;
 
-static bool lower_fragment(const Shader *shader, FragmentProgram *program) {
-    if (shader->varying_control || shader->may_discard) return false;
+static _Thread_local u64 lower_fail;
+static bool lower_fragment(Shader *shader, FragmentProgram *program,
+                           const MaxwellConstantBuffer *constants, MaxwellMemory memory, void *context) {
+    /* For a shader with discard, compile both paths and test predicates at
+       each pixel. Forward branches to the final EXIT can return directly. */
+    bool all_paths = shader->may_discard;
+    if (shader->varying_control && !all_paths) { lower_fail = 1; return false; }
     program->count = 0;
     program->registers = 4;
     for (unsigned pc = 1; pc < shader->count; ++pc) {
-        if (!shader->executed[pc]) continue;
+        if (!(pc & 3) || (!all_paths && !shader->executed[pc])) continue;
         u64 code = shader->words[pc], opcode = code & 0xfff8000000000000ULL;
         if (code == 0xe30000000007000fULL) return true;
         FragmentOp op = {.dst = code & 255, .a = (code >> 8) & 255, .b = (code >> 20) & 255,
                          .c = (code >> 39) & 255};
-        if ((code & 0xfff000000000ff00ULL) == 0x010000000000f000ULL) {
+        op.pred = all_paths ? (code >> 16) & 15 : 7;
+        if (all_paths && ((code >> 60) == 4 || (code & 0xff80000000000000ULL) == 0x5180000000000000ULL)) {
+            u32 literal;
+            if (!read_constant(shader,pc,constants,code,&literal,memory,context)) { lower_fail = code; return false; }
+        }
+        if (all_paths && (code & 0xfffffffffff0ffffULL) == 0xe33000000000000fULL) {
+            op.opcode = F_DISCARD;
+        } else if (all_paths && (code & 0xfffff0000000ffffULL) == 0xe24000000000000fULL) {
+            unsigned disp = (code >> 20) & 0xffffff;
+            op.opcode = disp % 8 == 0 && pc + 1 + disp/8 == shader->count-1 ? F_EXIT : F_FALLBACK;
+        } else if (all_paths && (code & 0xfffffffffff000ffULL) == 0x5bb383800ff00007ULL) {
+            op.opcode = F_COMPARE; /* FSETP.LE.AND P0, PT, Ra, RZ, PT */
+            op.literal = 3;
+        } else if (all_paths && (code & 0xfffffffffff000ffULL) == 0x5bb483800ff00007ULL) {
+            op.opcode = F_COMPARE; /* FSETP.GT.AND */
+            op.literal = 4;
+        } else if (all_paths && (code & 0xfffffff0000fffffULL) == 0x4b6503900007ff07ULL &&
+                   ((code >> 39) & 15) == 7) {
+            op.opcode = F_PREDICATE; /* ISETP.EQ.S32.AND P0, PT, RZ, c[], PT */
+            op.literal = shader->literal[pc] == 0;
+        } else if ((code & 0xfffffffff000ff00ULL) == 0x5cb0100000000900ULL) {
+            op.opcode = F_U16;
+        } else if ((code & 0xfff000000000ff00ULL) == 0x010000000000f000ULL) {
             op.opcode = F_CONST;
             op.literal = (u32)(code >> 20);
         } else if ((code & 0xffffff800000ff00ULL) == 0x4c98078000000000ULL) {
@@ -1087,17 +1349,23 @@ static bool lower_fragment(const Shader *shader, FragmentProgram *program) {
             if (code & (1ULL << 54)) op.flags |= F_REG_B;
         } else if ((code & 0xfffffffffff00000ULL) == 0x5080000000400000ULL) {
             op.opcode = F_RCP;
-        } else if ((code & 0xfffc000000000000ULL) == 0xd830000000000000ULL) {
-            op.opcode = F_TEXTURE;
+        } else if ((code & 0xfffc000000000000ULL) == 0xd830000000000000ULL ||
+                   (code & 0xfffc000000000000ULL) == 0xd8f0000000000000ULL) {
+            op.opcode = code & (1ULL << 54) ? F_ARRAY_TEXTURE : F_TEXTURE;
+            if (op.dst >= 254 || ((code >> 28) & 255) >= 254 ||
+                (op.opcode == F_ARRAY_TEXTURE && op.a >= 255)) { lower_fail = code; return false; }
             op.c = (code >> 28) & 255;
             op.literal = ((code >> 36) & 0x1fff) * 4;
         } else if (op.dst == 255 && (opcode == 0x4c40000000000000ULL ||
                                    (code & 0xfef8000000000000ULL) == 0x3840000000000000ULL)) {
+            if (all_paths) { lower_fail = code; return false; }
             continue; /* Predicate selection was already resolved by preflight. */
         } else {
             u64 fma = code & 0xff80000000000000ULL;
             if (fma == 0x4980000000000000ULL || fma == 0x5180000000000000ULL ||
                 fma == 0x5980000000000000ULL) {
+                if (code & 0x0058800000000000ULL ||
+                    (fma == 0x5980000000000000ULL && (code & 0x0000007ff0000000ULL))) { lower_fail = code; return false; }
                 op.opcode = F_FMA;
                 op.literal = shader->literal_valid[pc] ? shader->literal[pc] : 0;
                 op.flags = fma == 0x5980000000000000ULL ? F_REG_B | F_REG_C : F_REG_C;
@@ -1114,15 +1382,20 @@ static bool lower_fragment(const Shader *shader, FragmentProgram *program) {
                        (opcode & 0xfef8000000000000ULL) == 0x3858000000000000ULL) {
                 if (opcode == 0x4c68000000000000ULL || opcode == 0x5c68000000000000ULL)
                     op.opcode = F_MUL;
-                else if (opcode == 0x5c60000000000000ULL)
+                else if (opcode == 0x5c60000000000000ULL) {
+                    if (all_paths) { lower_fail = code; return false; }
                     op.opcode = shader->min_selected[pc] ? F_MIN : F_MAX;
-                else op.opcode = F_ADD;
+                } else op.opcode = F_ADD;
+                unsigned rounding = op.opcode == F_MIN || op.opcode == F_MAX ? 0 : (code >> 39) & 3;
+                if ((code & (1ULL << 47)) || (rounding && !(op.opcode == F_MUL && rounding == 3)) ||
+                    ((code >> 60) == 5 && (code & 0x0000007ff0000000ULL))) { lower_fail = code; return false; }
                 if ((code >> 60) == 4) op.literal = shader->literal[pc];
                 else if ((code >> 60) == 3)
                     op.literal = ((u32)(code >> 20) & 0x7ffff) << 12 | ((u32)(code >> 25) & 0x80000000);
                 else op.flags |= F_REG_B;
                 if (code & (1ULL << 44)) op.flags |= F_FTZ;
                 if (op.opcode == F_MUL) {
+                    if (code & ((7ULL << 41) | (1ULL << 45))) { lower_fail = code; return false; }
                     if (code & (1ULL << 48)) op.flags |= F_NEG_B;
                     if (((code >> 39) & 3) == 3) op.flags |= F_RZ;
                 } else {
@@ -1131,31 +1404,35 @@ static bool lower_fragment(const Shader *shader, FragmentProgram *program) {
                     if (code & (1ULL << 48)) op.flags |= F_NEG_A;
                     if (code & (1ULL << 45)) op.flags |= F_NEG_B;
                 }
-            } else return false;
+            } else { lower_fail = code; return false; }
             if (code & (1ULL << 50)) op.flags |= F_SAT;
         }
         if (op.dst == 255) continue;
         unsigned regs[] = {op.dst, op.a, op.b, op.c};
-        if (op.opcode == F_TEXTURE) {
+        if (op.opcode == F_TEXTURE || op.opcode == F_ARRAY_TEXTURE) {
+            if (op.opcode == F_ARRAY_TEXTURE) regs[1] += 1;
             regs[0] += 1;
             regs[3] += 1;
         }
         for (unsigned i = 0; i < 4; ++i)
             if (regs[i] < 255 && regs[i] >= program->registers) program->registers = regs[i]+1;
-        if (program->count == sizeof(program->ops)/sizeof(program->ops[0])) return false;
+        if (program->count == sizeof(program->ops)/sizeof(program->ops[0])) { lower_fail = code; return false; }
         program->ops[program->count++] = op;
     }
+    lower_fail = 2;
     return false;
 }
 
 static bool shade_fragment(const FragmentProgram *program, const FragmentInput *input, u32 output[4],
                            TextureSet *textures, const u32 *reg, const MaxwellConstantBuffer *constants,
-                           MaxwellMemory memory, void *context) {
+                           MaxwellMemory memory, void *context, bool *discarded) {
+    bool predicates[8] = {[7] = true};
     float r[256];
     memset(r,0,program->registers*sizeof(*r));
     r[255] = 0;
     for (unsigned i = 0; i < program->count; ++i) {
         const FragmentOp *op = &program->ops[i];
+        if (predicates[op->pred & 7] == (op->pred >= 8)) continue;
         float value;
         switch (op->opcode) {
         case F_CONST: value = as_float(op->literal); break;
@@ -1165,14 +1442,29 @@ static bool shade_fragment(const FragmentProgram *program, const FragmentInput *
             if (op->literal == 0x7c) value = input->inv_w;
             else {
                 unsigned attr = (op->literal - VARYING_BASE)/4;
-                if (!(input->varying_mask & (1u << attr))) return false;
+                if (attr >= VARYING_COMPONENTS || !(input->varying_mask & (1u << attr))) return false;
                 value = input->varying_over_w[attr];
             }
             if (op->flags & F_REG_B) value *= r[op->b];
             break;
-        case F_TEXTURE: {
+        case F_U16: {
+            float v = nearbyintf(flush_subnormal(r[op->b]));
+            value = as_float(!(v > 0) ? 0 : v >= 65535 ? 65535 : (u32)v);
+            break;
+        }
+        case F_COMPARE: {
+            float v = flush_subnormal(r[op->a]);
+            predicates[0] = op->literal == 3 ? v <= 0.0f : v > 0.0f;
+            continue;
+        }
+        case F_PREDICATE: predicates[0] = op->literal != 0; continue;
+        case F_DISCARD: *discarded = true; return true;
+        case F_FALLBACK: return false;
+        case F_EXIT: memcpy(output,r,4*sizeof(*output)); return true;
+        case F_TEXTURE: case F_ARRAY_TEXTURE: {
             float rgba[4];
-            if (!sample_texture(textures,op->literal,r[op->a],r[op->b],0,rgba,NULL,
+            bool array = op->opcode == F_ARRAY_TEXTURE;
+            if (!sample_texture(textures,op->literal,r[op->a+array],r[op->b],array ? float_bits(r[op->a]) & 0xffff : 0,rgba,NULL,
                                 reg,constants,memory,context)) return false;
             r[op->dst] = rgba[0];
             r[op->dst+1] = rgba[1];
@@ -1217,6 +1509,33 @@ static bool shade_fragment(const FragmentProgram *program, const FragmentInput *
 
 static float edge(ScreenVertex a, ScreenVertex b, float x, float y) {
     return (b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x);
+}
+
+/* Screen-space Y grows down, so a positive signed area is clockwise. */
+static bool triangle_culled(const u32 *reg, const ScreenVertex *a,
+                            const ScreenVertex *b, const ScreenVertex *c) {
+    if (!(reg[METHOD(0x1918)] & 1)) return false;
+    const u32 front_face = reg[METHOD(0x191c)], cull_face = reg[METHOD(0x1920)];
+    const bool clockwise = edge(*a,*b,c->x,c->y) > 0;
+    const bool front = clockwise == (front_face == 0x900);
+    return cull_face == 0x408 || (front ? cull_face == 0x404 : cull_face == 0x405);
+}
+
+static bool alpha_passes(const u32 *reg, u32 alpha_bits) {
+    if (!(reg[METHOD(0x12ec)] & 1)) return true;
+    u32 function = reg[METHOD(0x1314)];
+    if (function >= 1 && function <= 8) function += 0x1ff;
+    float alpha = as_float(alpha_bits), reference = as_float(reg[METHOD(0x1310)]);
+    switch (function) {
+    case 0x201: return alpha < reference;
+    case 0x202: return alpha == reference;
+    case 0x203: return alpha <= reference;
+    case 0x204: return alpha > reference;
+    case 0x205: return alpha != reference;
+    case 0x206: return alpha >= reference;
+    case 0x207: return true;
+    default: return false;
+    }
 }
 
 static bool inside_edge(ScreenVertex a, ScreenVertex b, float x, float y) {
@@ -1452,7 +1771,7 @@ static void shade_rows(void *context, size_t job) {
         u8 *pixels = span_pixels(work,row);
         row = next;
         if (span.left == span.right) continue;
-        if ((work->blend->enabled || fragment.may_discard) && !transfer_span(work,y,span,pixels,false)) {
+        if ((work->blend->enabled || fragment.may_discard || (work->reg[METHOD(0x12ec)] & 1)) && !transfer_span(work,y,span,pixels,false)) {
             work->failed[job] = true;
             return;
         }
@@ -1462,16 +1781,17 @@ static void shade_rows(void *context, size_t job) {
             FragmentInput input = pixel_input(p,px,py,work->area);
             u32 output[4];
             bool discarded = false;
-            bool shaded = work->lowered ?
+            bool shaded = work->lowered &&
                 shade_fragment(work->lowered,&input,output,&textures,work->reg,work->constants,
-                               work->memory,work->context) :
-                execute_shader(&fragment,NULL,0,0,output,&work->faults[job],work->constants,work->memory,
+                               work->memory,work->context,&discarded);
+            if (!shaded) shaded = execute_shader(&fragment,false,0,0,output,&work->faults[job],work->constants,work->memory,
                                work->context,NULL,&input,work->reg,&textures,NULL,&discarded,NULL);
             if (!shaded) {
                 work->failed[job] = true;
                 return;
             }
-            if (!discarded) output_color(output,work->blend,work->blend->enabled ? pixels : black,pixels);
+            if (!discarded && alpha_passes(work->reg,output[3]))
+                output_color(output,work->blend,work->blend->enabled ? pixels : black,pixels);
         }
     }
 }
@@ -1559,14 +1879,15 @@ static bool rasterize(ScreenVertex p[3], u32 width, u32 height, u32 pitch,
                                               edge(p[0],p[1],px,py)/area};
                     FragmentInput input = interpolate(p,weights);
                     bool discarded = false;
-                    bool shaded = lowered ? shade_fragment(lowered,&input,output,textures,reg,constants,memory,context)
-                                          : execute_shader(fragment,NULL,0,0,output,shader_fault,constants,memory,context,
+                    bool shaded = lowered && shade_fragment(lowered,&input,output,textures,reg,constants,memory,context,&discarded);
+                    if (!shaded) shaded = execute_shader(fragment,false,0,0,output,shader_fault,constants,memory,context,
                                                            NULL,&input,reg,textures,NULL,&discarded,NULL);
                     if (!shaded) return false;
                     if (discarded) continue;
                 } else {
                     memcpy(output,flat_output,sizeof(output));
                 }
+                if (!alpha_passes(reg,output[3])) continue;
                 u64 offset = tiled ? surface_block_linear_offset(x*4,y,pitch,block_height)
                                    : (u64)y*pitch + x*4;
                 u8 dest[4] = {0}, pixel[4];
@@ -1577,6 +1898,808 @@ static bool rasterize(ScreenVertex p[3], u32 width, u32 height, u32 pitch,
     return true;
 }
 
+/* ---------------------------------------------------------------------------
+   Metal path. The lowered fragment program (the same one the CPU fast path
+   interprets) is translated to Metal Shading Language op for op, so the GPU
+   computes what shade_fragment() computes. Anything outside that subset stays
+   on the CPU rasterizer.
+   --------------------------------------------------------------------------- */
+typedef struct { u32 offset; bool array; } MetalTextureUse;
+
+/* Full Maxwell fragment-shader compiler. Each instruction slot becomes a
+   switch case inside a dispatch loop, so arbitrary control flow (BRA, SSY/SYNC,
+   PBK/BRK) works; straight-line code falls through between cases. Semantics
+   mirror execute_shader() instruction for instruction. Constant buffers are
+   read from a bound buffer, so the source depends only on the shader code. */
+typedef struct {
+    char *out; size_t cap, len;
+    u32 attributes, slots;
+    MetalTextureUse *uses; unsigned use_count;
+    bool failed;
+} MslBuilder;
+
+static void emit(MslBuilder *m, const char *format, ...) {
+    if (m->len >= m->cap) { m->failed = true; return; }
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(m->out + m->len, m->cap - m->len, format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= m->cap - m->len) { m->failed = true; m->len = m->cap; return; }
+    m->len += (size_t)n;
+}
+
+/* Register read as a uint expression; RZ reads zero. */
+static const char *RU(char buf[12], unsigned r) {
+    if (r == 255) return "0u";
+    snprintf(buf, 12, "r%u", r);
+    return buf;
+}
+
+static void emit_cbuf(MslBuilder *m, char out[48], u64 op) {
+    unsigned slot = (op >> 34) & 31;
+    u32 offset = ((op >> 20) & 0x3fff) * 4;
+    m->slots |= 1u << slot;
+    snprintf(out, 48, "cb(cbd, cbt, %uu, %uu)", slot, offset);
+}
+
+static void emit_pred(char out[24], unsigned pred) {
+    pred &= 15;
+    if ((pred & 7) == 7) snprintf(out, 24, "%s", pred >= 8 ? "false" : "true");
+    else snprintf(out, 24, "%sp%u", pred >= 8 ? "!" : "", pred & 7);
+}
+
+static const char *msl_prelude =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "static inline float F(uint x) { return as_type<float>(x); }\n"
+    "static inline uint U(float x) { return as_type<uint>(x); }\n"
+    "static inline float ftz(float x) { uint b = as_type<uint>(x);\n"
+    "  return (b & 0x7fffffffu) < 0x00800000u ? as_type<float>(b & 0x80000000u) : x; }\n"
+    "static inline float rz(float p, float a, float b) {\n"
+    "  if (!isfinite(a) || !isfinite(b)) return p;\n"
+    "  float e = fma(a, b, -p);\n"
+    "  return ((p > 0.0f && e < 0.0f) || (p < 0.0f && e > 0.0f)) ? as_type<float>(as_type<uint>(p) - 1u) : p; }\n"
+    "static inline float sat(float v) { return fmin(1.0f, fmax(0.0f, v)); }\n"
+    "static inline long vop(uint value, uint sel, bool literal) {\n"
+    "  uint kind = sel & 7u;\n"
+    "  if (!literal && kind < 4u) { uint by = (value >> (kind * 8u)) & 0xffu;\n"
+    "    return (sel & 8u) ? long(char(by)) : long(by); }\n"
+    "  if (literal || kind < 6u) { uint h = literal ? value : (value >> ((kind & 1u) * 16u)) & 0xffffu;\n"
+    "    return (sel & 8u) ? long(short(h)) : long(h); }\n"
+    "  return (sel & 8u) ? long(int(value)) : long(value); }\n"
+    "static inline uint cb(const device uint *d, constant uint2 *t, uint slot, uint off) {\n"
+    "  uint2 e = t[slot & 31u];\n"
+    "  if (off > e.y || e.y - off < 4u) return 0u;\n"
+    "  return d[e.x + off / 4u]; }\n";
+
+static bool compile_instruction(MslBuilder *m, const Shader *shader, unsigned pc) {
+    u64 op = shader->words[pc];
+    unsigned next = pc + 1;
+    unsigned dst = op & 255, a = (op >> 8) & 255, b = (op >> 20) & 255, c39 = (op >> 39) & 255;
+    unsigned pred = (op >> 16) & 15;
+    char ra[12], rb[12], rc[12], P[24], K[48];
+    const char *A = RU(ra, a), *B = RU(rb, b);
+    u64 instruction = op & 0xfff0000000000000ULL;
+    emit(m, "  case %uu: {\n", pc);
+    /* SSY / PBK push unconditionally, before predication. */
+    if (instruction == 0xe290000000000000ULL || instruction == 0xe2a0000000000000ULL) {
+        if (op & 32) return false;
+        s32 displacement = (op >> 20) & 0xffffff;
+        if (displacement & 0x800000) displacement -= 0x1000000;
+        s64 target = (s64)next + displacement / 8;
+        if (displacement % 8 || target < 0 || target >= shader->count) return false;
+        bool sync = instruction == 0xe290000000000000ULL;
+        emit(m, "    if (%s < 32u) %s[%s++] = %uu;\n  }\n", sync ? "sd" : "bd", sync ? "ss" : "bs", sync ? "sd" : "bd",
+             (unsigned)target);
+        return true;
+    }
+    emit_pred(P, pred);
+    emit(m, "    if (%s) {\n", P);
+#define W(expr_fmt, ...) do { if (dst != 255) emit(m, "      r%u = " expr_fmt ";\n", dst, __VA_ARGS__); } while (0)
+    u64 opcode = op & 0xfff8000000000000ULL;
+    u64 compare_opcode = op & 0xfff0000000000000ULL;
+    if ((op & 0xfffffffffff0ffffULL) == 0xf0f800000000000fULL) {           /* SYNC */
+        emit(m, "      if (sd == 0u) { discard_fragment(); return float4(0.0f); }\n      JUMP(ss[--sd]);\n");
+    } else if ((op & 0xfffffffffff0ffe0ULL) == 0xe340000000000000ULL) {     /* BRK */
+        unsigned condition = op & 31;
+        if (condition > 15) return false;
+        if (condition != 15) emit(m, "      if ((%uu & cc) != 0u) {\n", condition);
+        else emit(m, "      {\n");
+        emit(m, "      if (bd == 0u) { discard_fragment(); return float4(0.0f); }\n"
+                "      uint t = bs[--bd];\n      while (sd > 0u && ss[sd - 1u] <= t) --sd;\n      JUMP(t);\n      }\n");
+    } else if ((op & 0xfff8000000000000ULL) == 0x5080000000000000ULL) {     /* MUFU */
+        static const char *fn[16] = {"precise::cos(x)", "precise::sin(x)", "precise::exp2(x)", "precise::log2(x)",
+                                     "1.0f / x", "precise::rsqrt(x)", NULL, NULL, "precise::sqrt(x)"};
+        unsigned f = (op >> 20) & 15;
+        if (!fn[f]) return false;
+        emit(m, "      { float x = F(%s);%s%s float v = %s;%s", A, op & (1ULL << 46) ? " x = fabs(x);" : "",
+             op & (1ULL << 48) ? " x = -x;" : "", fn[f], op & (1ULL << 50) ? " v = sat(v);" : "");
+        if (dst != 255) emit(m, " r%u = U(v);", dst);
+        emit(m, " }\n");
+    } else if ((op & 0xfffffffffff0ffffULL) == 0xe33000000000000fULL) {     /* KIL */
+        emit(m, "      discard_fragment(); return float4(0.0f);\n");
+    } else if ((op & 0xfffffffffff0ffffULL) == 0xe30000000000000fULL) {     /* EXIT */
+        emit(m, "      return float4(F(r0), F(r1), F(r2), F(r3));\n");
+    } else if ((op & 0xfff000000000ff00ULL) == 0x010000000000f000ULL ||
+               (op & 0xfff0000000000000ULL) == 0x0100000000000000ULL) {     /* MOV32I */
+        W("0x%08xu", (u32)(op >> 20));
+    } else if ((op & 0xfff807fff000ff00ULL) == 0x5c98078000000000ULL) {     /* MOV R */
+        W("%s", B);
+    } else if ((op & 0xffffff800000ff00ULL) == 0x4c98078000000000ULL) {     /* MOV C */
+        emit_cbuf(m, K, op);
+        W("%s", K);
+    } else if ((op & 0xfc00000000000000ULL) == 0x0800000000000000ULL) {     /* FADD32I */
+        if (op & (1ULL << 52)) return false;
+        emit(m, "      { float x = F(%s), y = F(0x%08xu);%s%s%s%s float v = %s;", A, (u32)(op >> 20),
+             op & (1ULL << 54) ? " x = fabs(x);" : "", op & (1ULL << 57) ? " y = fabs(y);" : "",
+             op & (1ULL << 56) ? " x = -x;" : "", op & (1ULL << 53) ? " y = -y;" : "",
+             op & (1ULL << 55) ? "ftz(ftz(x) + ftz(y))" : "x + y");
+        if (dst != 255) emit(m, " r%u = U(v);", dst);
+        emit(m, " }\n");
+    } else if ((op & 0xff00000000000000ULL) == 0x1e00000000000000ULL) {     /* FMUL32I */
+        if (op & 0x0050000000000000ULL) return false;
+        emit(m, "      { float x = F(%s), y = F(0x%08xu); float v = %s;%s", A, (u32)(op >> 20),
+             op & (1ULL << 53) ? "ftz(ftz(x) * ftz(y))" : "x * y", op & (1ULL << 55) ? " v = sat(v);" : "");
+        if (dst != 255) emit(m, " r%u = U(v);", dst);
+        emit(m, " }\n");
+    } else {
+        bool fsetp_immediate = (op & 0xfef0000000000000ULL) == 0x36b0000000000000ULL;
+        bool isetp_immediate = (op & 0xfef0000000000000ULL) == 0x3660000000000000ULL;
+        bool fset_immediate = (op & 0xfe00000000000000ULL) == 0x3000000000000000ULL;
+        bool fset = (op >> 56) == 0x58 || (op >> 56) == 0x48 || fset_immediate;
+        bool iset_immediate = (op & 0xfef0000000000000ULL) == 0x3650000000000000ULL;
+        bool iset = compare_opcode == 0x4b50000000000000ULL || compare_opcode == 0x5b50000000000000ULL || iset_immediate;
+        bool compare_float = compare_opcode == 0x4bb0000000000000ULL || compare_opcode == 0x5bb0000000000000ULL ||
+                             fsetp_immediate || fset;
+        bool compare_int = compare_opcode == 0x4b60000000000000ULL || compare_opcode == 0x5b60000000000000ULL ||
+                           isetp_immediate || iset;
+        bool compare_subword = opcode == 0x50f0000000000000ULL;
+        bool branch = (op & 0xfffff0000000ffffULL) == 0xe24000000000000fULL;
+        bool branch_register = (op & 0xfffff000000000ffULL) == 0xe25000000000000fULL;
+        bool multiply = opcode == 0x4c68000000000000ULL || opcode == 0x5c68000000000000ULL ||
+                        (opcode & 0xfef8000000000000ULL) == 0x3868000000000000ULL;
+        bool add = opcode == 0x4c58000000000000ULL || opcode == 0x5c58000000000000ULL ||
+                   (opcode & 0xfef8000000000000ULL) == 0x3858000000000000ULL;
+        bool minmax = opcode == 0x5c60000000000000ULL || opcode == 0x4c60000000000000ULL ||
+                      (opcode & 0xfef8000000000000ULL) == 0x3860000000000000ULL;
+        bool register_fma = (op & 0xff80000000000000ULL) == 0x5980000000000000ULL;
+        bool immediate_fma = (op & 0xfe80000000000000ULL) == 0x3280000000000000ULL;
+        bool fma = (op & 0xff80000000000000ULL) == 0x4980000000000000ULL ||
+                   (op & 0xff80000000000000ULL) == 0x5180000000000000ULL || register_fma || immediate_fma;
+        u64 texture_opcode = op & 0xfffc000000000000ULL;
+        bool array_sample = texture_opcode == 0xd8f0000000000000ULL;
+        if (compare_float || compare_int || compare_subword) {
+            bool register_rhs = compare_subword ? (op & (1ULL << 50)) != 0 : (op >> 60) == 5;
+            char rhs[64];
+            snprintf(rhs, sizeof(rhs), "%s", B);
+            if ((op >> 60) == 4) { emit_cbuf(m, K, op); snprintf(rhs, sizeof(rhs), "%s", K); }
+            if (fsetp_immediate || fset_immediate)
+                snprintf(rhs, sizeof(rhs), "0x%08xu", ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u));
+            if (isetp_immediate || iset_immediate) {
+                u32 v = (op >> 20) & 0x7ffff;
+                if (op & (1ULL << 56)) v |= 0xfff80000;
+                snprintf(rhs, sizeof(rhs), "0x%08xu", v);
+            }
+            emit(m, "      { bool cmp;\n");
+            if (compare_float) {
+                unsigned mask = (op >> 48) & 15;
+                emit(m, "      { float x = F(%s), y = F(%s);%s%s%s%s%s\n", A, rhs,
+                     op & (1ULL << (fset ? 54 : 7)) ? " x = fabs(x);" : "", op & (1ULL << 44) ? " y = fabs(y);" : "",
+                     op & (1ULL << 43) ? " x = -x;" : "", op & (1ULL << (fset ? 53 : 6)) ? " y = -y;" : "",
+                     op & (1ULL << (fset ? 55 : 47)) ? " x = ftz(x); y = ftz(y);" : "");
+                emit(m, "        cmp = (isnan(x) || isnan(y)) ? %s : x < y ? %s : x == y ? %s : %s; }\n",
+                     mask & 8 ? "true" : "false", mask & 1 ? "true" : "false", mask & 2 ? "true" : "false",
+                     mask & 4 ? "true" : "false");
+            } else if (compare_subword) {
+                unsigned a_select = ((op >> 45) & 8) | ((op >> 36) & 7);
+                unsigned b_select = ((op >> 46) & 8) | ((op >> 28) & 7);
+                if ((a_select & 7) == 7 || (register_rhs && (b_select & 7) == 7)) return false;
+                unsigned comparison = ((op >> 43) & 3) | ((op >> 45) & 4);
+                if (register_rhs)
+                    emit(m, "      { long x = vop(%s, %uu, false), y = vop(%s, %uu, false);\n", A, a_select, rhs, b_select);
+                else
+                    emit(m, "      { long x = vop(%s, %uu, false), y = vop(%uu, %uu, true);\n", A, a_select,
+                         (u32)((op >> 20) & 0xffff), b_select);
+                emit(m, "        uint rel = x < y ? 1u : x == y ? 2u : 4u; cmp = (%uu & rel) != 0u; }\n", comparison);
+            } else {
+                if (op & (1ULL << 43)) return false;
+                unsigned mask = (op >> 49) & 7;
+                if (op & (1ULL << 48))
+                    emit(m, "      { uint l = %s, h = %s; uint rel = int(l) < int(h) ? 1u : l == h ? 2u : 4u; cmp = (%uu & rel) != 0u; }\n", A, rhs, mask);
+                else
+                    emit(m, "      { uint l = %s, h = %s; uint rel = l < h ? 1u : l == h ? 2u : 4u; cmp = (%uu & rel) != 0u; }\n", A, rhs, mask);
+            }
+            unsigned combine = (op >> 45) & 3, source = (op >> 39) & 15;
+            if (combine == 3) return false;
+            char S[24];
+            emit_pred(S, source);
+            emit(m, "      bool in_p = %s;\n", S);
+            const char *combined = combine == 0 ? "(cmp && in_p)" : combine == 1 ? "(cmp || in_p)" : "(cmp != in_p)";
+            if (fset || iset) {
+                bool float_result = (op & (1ULL << (fset ? 52 : 44))) != 0;
+                emit(m, "      uint res = %s ? 0x%08xu : 0u;\n", combined, float_result ? 0x3f800000u : 0xffffffffu);
+                if (op & (1ULL << 47)) emit(m, "      cc = res == 0u ? 2u : int(res) < 0 ? 1u : 4u;\n");
+                if (dst != 255) emit(m, "      r%u = res;\n", dst);
+            } else {
+                unsigned pp = (dst >> 3) & 7, q = dst & 7;
+                const char *negated = combine == 0 ? "(!cmp && in_p)" : combine == 1 ? "(!cmp || in_p)" : "((!cmp) != in_p)";
+                emit(m, "      bool np = %s, nq = %s;\n", combined, negated);
+                if (pp != 7) emit(m, "      p%u = np;\n", pp);
+                if (q != 7) emit(m, "      p%u = nq;\n", q);
+            }
+            emit(m, "      }\n");
+        } else if (branch || branch_register) {
+            s32 displacement = (op >> 20) & 0xffffff;
+            if (displacement & 0x800000) displacement -= 0x1000000;
+            if (branch) {
+                s64 target = (s64)next + displacement / 8;
+                if (displacement % 8 || target < 0 || (u64)target >= shader->count) return false;
+                emit(m, "      JUMP(%uu);\n", (unsigned)target);
+            } else {
+                emit(m, "      { int rel = %d + int(%s); if (rel %% 8 != 0) { discard_fragment(); return float4(0.0f); }\n"
+                        "        JUMP(uint(%d + rel / 8)); }\n", displacement, A, (int)next);
+            }
+        } else if (opcode == 0x4c40000000000000ULL || (op & 0xfef8000000000000ULL) == 0x3840000000000000ULL) {
+            if (op & ((1ULL << 43) | (1ULL << 47))) return false;
+            char operand[64];
+            u32 imm = (op >> 20) & 0x7ffff;
+            if ((op >> 60) == 3 && (op & (1ULL << 56))) imm |= 0xfff80000;
+            if (opcode == 0x4c40000000000000ULL) { emit_cbuf(m, K, op); snprintf(operand, sizeof(operand), "%s", K); }
+            else snprintf(operand, sizeof(operand), "0x%08xu", imm);
+            unsigned logic = (op >> 41) & 3, pp = (op >> 48) & 7, condition = (op >> 44) & 3;
+            emit(m, "      { uint l = %s%s, o = %s%s;\n", op & (1ULL << 39) ? "~" : "", A,
+                 op & (1ULL << 40) ? "~" : "", operand);
+            emit(m, "        uint v = %s;\n", logic == 0 ? "l & o" : logic == 1 ? "l | o" : logic == 2 ? "l ^ o" : "o");
+            if (pp != 7 && condition)
+                emit(m, "        p%u = %s;\n", pp, condition == 1 ? "true" : condition == 2 ? "v == 0u" : "v != 0u");
+            if (dst != 255) emit(m, "        r%u = v;\n", dst);
+            emit(m, "      }\n");
+        } else if (opcode == 0x4c10000000000000ULL || opcode == 0x5c10000000000000ULL ||
+                   (opcode & 0xfef8000000000000ULL) == 0x3810000000000000ULL) {
+            if (op & (1ULL << 50)) return false;
+            bool extend = (op & (1ULL << 43)) != 0;
+            if ((op & 0x0003000000000000ULL) && (extend || (op & (1ULL << 47)))) return false;
+            char rhs[64];
+            snprintf(rhs, sizeof(rhs), "%s", B);
+            if ((op >> 60) == 4) { emit_cbuf(m, K, op); snprintf(rhs, sizeof(rhs), "%s", K); }
+            if ((op >> 60) == 3) {
+                u32 v = (op >> 20) & 0x7ffff;
+                if (op & (1ULL << 56)) v |= 0xfff80000;
+                snprintf(rhs, sizeof(rhs), "0x%08xu", v);
+            }
+            emit(m, "      { uint l = %s, h = %s;%s%s ulong sum = ulong(l) + ulong(h)%s;", A, rhs,
+                 op & (1ULL << 49) ? " l = 0u - l;" : "", op & (1ULL << 48) ? " h = 0u - h;" : "",
+                 extend ? " + (carry ? 1ul : 0ul)" : "");
+            if (dst != 255) emit(m, " r%u = uint(sum);", dst);
+            if (op & (1ULL << 47)) emit(m, " carry = sum > 0xfffffffful;");
+            emit(m, " }\n");
+        } else if (opcode == 0xeed0000000000000ULL) {
+            return false; /* global memory loads stay on the CPU */
+        } else if (opcode == 0xf0f0000000000000ULL) {
+            /* DEPBAR: nothing to wait for. */
+        } else if ((op & 0xfff0000000000000ULL) == 0x0400000000000000ULL) {
+            W("%s & 0x%08xu", A, (u32)(op >> 20));
+        } else if ((op & 0xfffeff8000000000ULL) == 0x3828000000000000ULL) {
+            unsigned shift = (op >> 20) & 0x7ffff;
+            if (op & (1ULL << 48)) W("uint(int(%s) >> %uu)", A, shift > 31 ? 31 : shift);
+            else if (shift > 31) W("%s", "0u");
+            else W("%s >> %uu", A, shift);
+        } else if ((op & 0xfffff9fff000d300ULL) == 0x5cb8000000000200ULL) {
+            unsigned size = (a >> 2) & 3, byte = (op >> 41) & 3;
+            if (size == 3 || byte + (1u << size) > 4) return false;
+            unsigned bits = 8u << size;
+            emit(m, "      { uint v = (%s >> %uu) & 0x%08xu;", B, byte * 8, bits == 32 ? 0xffffffffu : (1u << bits) - 1);
+            if (a & 32) emit(m, " v = (v ^ 0x%08xu) - 0x%08xu;", 1u << (bits - 1), 1u << (bits - 1));
+            if (dst != 255) emit(m, " r%u = U(%s);", dst, a & 32 ? "float(int(v))" : "float(v)");
+            emit(m, " }\n");
+        } else if ((op & 0xfef8000000000000ULL) == 0x36f0000000000000ULL) {
+            if (op & (1ULL << 47)) return false;
+            unsigned offset = b, bits = (op >> 28) & 255;
+            if (offset >= 32) bits = 0;
+            else if (bits > 32 - offset) bits = 32 - offset;
+            u32 mask = bits ? (UINT32_MAX >> (32 - bits)) << offset : 0;
+            if (bits) W("(%s & 0x%08xu) | ((%s << %uu) & 0x%08xu)", RU(rc, c39), ~mask, A, offset, mask);
+            else W("%s & 0x%08xu", RU(rc, c39), ~mask);
+        } else if ((op & 0xffffff8000000000ULL) == 0x3800000000000000ULL) {
+            unsigned position = b, length = (op >> 28) & 255;
+            if (position >= 32) length = 0;
+            else if (length > 32 - position) length = 32 - position;
+            if (length) W("(%s >> %uu) & 0x%08xu", A, position, UINT32_MAX >> (32 - length));
+            else W("%s", "0u");
+        } else if (compare_opcode == 0x5cc0000000000000ULL) {
+            if (op & 0x0001800000000000ULL || op & (63ULL << 31)) return false;
+            W("(%s%s) + (%s%s) + (%s%s)", op & (1ULL << 51) ? "0u - " : "", A, op & (1ULL << 50) ? "0u - " : "", B,
+              op & (1ULL << 49) ? "0u - " : "", RU(rc, c39));
+        } else if ((op & 0xfff0000000000000ULL) == 0x1c00000000000000ULL) {
+            W("%s + 0x%08xu", A, (u32)(op >> 20));
+        } else if ((op & 0xfef0000000000000ULL) == 0x3640000000000000ULL) {
+            u32 literal = (op >> 20) & 0x7ffff;
+            if (op & (1ULL << 56)) literal |= 0xfff80000;
+            unsigned mask = (op >> 49) & 7;
+            emit(m, "      { uint z = %s; uint rel = z == 0u ? 2u : (%s && int(z) < 0) ? 1u : 4u;", RU(rc, c39),
+                 op & (1ULL << 48) ? "true" : "false");
+            if (dst != 255) emit(m, " r%u = (%uu & rel) != 0u ? %s : 0x%08xu;", dst, mask, A, literal);
+            emit(m, " }\n");
+        } else if ((op & 0xffffff8000000000ULL) == 0x3820038000000000ULL) {
+            W("min(%s, 0x%08xu)", A, (u32)((op >> 20) & 0x7ffff));
+        } else if ((op & 0xfffffffff000ff00ULL) == 0x5cb0100000000900ULL) {
+            emit(m, "      { float v = rint(ftz(F(%s)));", B);
+            if (dst != 255) emit(m, " r%u = !(v > 0.0f) ? 0u : v >= 65535.0f ? 65535u : uint(v);", dst);
+            emit(m, " }\n");
+        } else if ((op & 0xfffffffff000ff00ULL) == 0x5cb0118000001a00ULL) {
+            W("uint(int(floor(ftz(F(%s)))))", B);
+        } else if (opcode == 0x5c18000000000000ULL || (opcode & 0xfef8000000000000ULL) == 0x3818000000000000ULL) {
+            if (op & (1ULL << 47)) return false;
+            bool immediate = (op >> 60) == 3;
+            char rhs[40];
+            if (immediate) {
+                u32 v = (op >> 20) & 0x7ffff;
+                if (op & (1ULL << 56)) v |= 0xfff80000;
+                snprintf(rhs, sizeof(rhs), "0x%08xu", v);
+            } else snprintf(rhs, sizeof(rhs), "%s", B);
+            W("(%s(%s << %uu)) + (%s%s)", op & (1ULL << 49) ? "0u - " : "", A, (unsigned)((op >> 39) & 31),
+              op & (1ULL << 48) ? "0u - " : "", rhs);
+        } else if ((op & 0xffffff8000000000ULL) == 0x3848000000000000ULL) {
+            u32 shift = (op >> 20) & 0x7ffff;
+            if (shift >= 32) W("%s", "0u");
+            else W("%s << %uu", A, shift);
+        } else if ((op & 0xfffff00000000000ULL) == 0xef95000000000000ULL ||
+                   (op & 0xfffff00000000000ULL) == 0xef94000000000000ULL) {
+            unsigned lanes = 1 + ((op >> 48) & 1), base = (op >> 36) & 31;
+            if (dst + lanes > 255) return false;
+            m->slots |= 1u << base;
+            emit(m, "      { uint ia = %s; uint slot = (%uu + (ia >> 16)) & 31u; uint off = (ia & 0xffffu) + uint(%d);\n",
+                 A, base, (int)(s16)((op >> 20) & 0xffff));
+            for (unsigned lane = 0; lane < lanes; ++lane)
+                emit(m, "        r%u = cb(cbd, cbt, slot, off + %uu);\n", dst + lane, 4 * lane);
+            emit(m, "      }\n");
+        } else if ((op & 0xfffff980000000ffULL) == 0x38f0000000000000ULL) {
+            unsigned mask = (op >> 20) & 127;
+            emit(m, "      { uint v = %s >> %uu;", A, (unsigned)((op >> 41) & 3) * 8);
+            for (unsigned p = 0; p < 7; ++p)
+                if (mask & (1u << p)) emit(m, " p%u = (v & %uu) != 0u;", p, 1u << p);
+            emit(m, " }\n");
+        } else if (multiply || add || fma || minmax) {
+            u64 modifiers = op & 0x007fff8000000000ULL;
+            bool ftz = false, round_to_zero = false;
+            int product_scale = 0;
+            char y[64], z[64] = "0.0f";
+            if (fma) {
+                if (modifiers & 0x0058800000000000ULL) return false;
+                char operand[64];
+                if (register_fma) {
+                    if (op & 0x0000007ff0000000ULL) return false;
+                    snprintf(operand, sizeof(operand), "F(%s)", B);
+                } else if (immediate_fma) {
+                    snprintf(operand, sizeof(operand), "F(0x%08xu)", ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u));
+                } else {
+                    emit_cbuf(m, K, op);
+                    snprintf(operand, sizeof(operand), "F(%s)", K);
+                }
+                char cz[24];
+                snprintf(y, sizeof(y), "%s", operand);
+                snprintf(z, sizeof(z), "F(%s)", RU(cz, c39));
+                if (!register_fma && (op >> 60) == 5) {
+                    char swap[64];
+                    memcpy(swap, y, sizeof(swap)); memcpy(y, z, sizeof(y)); memcpy(z, swap, sizeof(z));
+                }
+                ftz = (op & (1ULL << 53)) != 0;
+                emit(m, "      { float x = F(%s), y = %s, z = %s;%s%s", A, y, z,
+                     op & (1ULL << 48) ? " y = -y;" : "", op & (1ULL << 49) ? " z = -z;" : "");
+            } else {
+                unsigned rounding = minmax ? 0 : (op >> 39) & 3;
+                if ((op & (1ULL << 47)) || (rounding != 0 && !(multiply && rounding == 3))) return false;
+                round_to_zero = rounding == 3;
+                if ((op >> 60) == 4) { emit_cbuf(m, K, op); snprintf(y, sizeof(y), "F(%s)", K); }
+                else if ((op >> 60) == 3)
+                    snprintf(y, sizeof(y), "F(0x%08xu)", ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u));
+                else {
+                    if (op & 0x0000007ff0000000ULL) return false;
+                    snprintf(y, sizeof(y), "F(%s)", B);
+                }
+                ftz = (op & (1ULL << 44)) != 0;
+                emit(m, "      { float x = F(%s), y = %s, z = 0.0f;", A, y);
+                if (multiply) {
+                    unsigned scale = (op >> 41) & 7;
+                    if ((op & (1ULL << 45)) || scale == 7 || (scale && round_to_zero)) return false;
+                    product_scale = scale < 4 ? -(int)scale : 7 - (int)scale;
+                    if (op & (1ULL << 48)) emit(m, " y = -y;");
+                } else {
+                    emit(m, "%s%s%s%s", op & (1ULL << 46) ? " x = fabs(x);" : "", op & (1ULL << 49) ? " y = fabs(y);" : "",
+                         op & (1ULL << 48) ? " x = -x;" : "", op & (1ULL << 45) ? " y = -y;" : "");
+                }
+            }
+            if (ftz) emit(m, " x = ftz(x); y = ftz(y); z = ftz(z);");
+            if (minmax) {
+                char S[24];
+                emit_pred(S, (op >> 39) & 15);
+                emit(m, " float v = (%s) ? fmin(x, y) : fmax(x, y);", S);
+            } else if (product_scale) {
+                emit(m, " float v = ldexp(x * y, %d);", product_scale);
+            } else {
+                emit(m, " float v = %s;", fma ? "fma(x, y, z)" : multiply ? "x * y" : "x + y");
+            }
+            if (round_to_zero) emit(m, " v = rz(v, x, y);");
+            if (ftz) emit(m, " v = ftz(v);");
+            if (op & (1ULL << 50)) emit(m, " v = sat(v);");
+            if (dst != 255) emit(m, " r%u = U(v);", dst);
+            emit(m, " (void)z; }\n");
+        } else if ((op & 0xffffffc00fffff00ULL) == 0xe003ff800ff7ff00ULL ||
+                   (op & 0xffffffc0000fff00ULL) == 0xe043ff800007ff00ULL) {
+            unsigned attribute = (op >> 28) & 1023;
+            char value[32];
+            if (attribute == 0x7c) snprintf(value, sizeof(value), "in.iw");
+            else {
+                if (attribute < VARYING_BASE || attribute >= VARYING_BASE + VARYING_COMPONENTS * 4 || (attribute & 3))
+                    return false;
+                unsigned component = (attribute - VARYING_BASE) / 4;
+                m->attributes |= 1u << component;
+                snprintf(value, sizeof(value), "in.a%u", component);
+            }
+            if (op & (1ULL << 54)) W("U(%s * F(%s))", value, B);
+            else W("U(%s)", value);
+        } else if (array_sample || texture_opcode == 0xd830000000000000ULL) {
+            unsigned other = (op >> 28) & 255;
+            u32 offset = ((op >> 36) & 0x1fff) * 4;
+            if (dst >= 254 || other >= 254 || (array_sample && a == 255)) return false;
+            unsigned k = 0;
+            while (k < m->use_count && m->uses[k].offset != offset) ++k;
+            if (k == m->use_count) {
+                if (k == 8) return false;
+                m->uses[k] = (MetalTextureUse){offset, array_sample};
+                ++m->use_count;
+            } else if (m->uses[k].array != array_sample) return false;
+            char ua[12];
+            if (array_sample)
+                emit(m, "      { float4 t = t%u.sample(s%u, float2(F(%s), F(%s)) * info[%u].xy, min(%s & 0xffffu, uint(info[%u].z)));\n",
+                     k, k, RU(ua, a + 1), B, k, A, k);
+            else
+                emit(m, "      { float4 t = t%u.sample(s%u, float2(F(%s), F(%s)) * info[%u].xy);\n", k, k, A, B, k);
+            emit(m, "        r%u = U(t.x); r%u = U(t.y); r%u = U(t.z); r%u = U(t.w); }\n", dst, dst + 1, other, other + 1);
+        } else if (opcode == 0x5c90000000000000ULL || opcode == 0x4c90000000000000ULL ||
+                   (opcode & 0xfef8000000000000ULL) == 0x3890000000000000ULL) {
+            char bits[64];
+            snprintf(bits, sizeof(bits), "%s", B);
+            if ((op >> 60) == 4) { emit_cbuf(m, K, op); snprintf(bits, sizeof(bits), "%s", K); }
+            if ((op >> 60) == 3)
+                snprintf(bits, sizeof(bits), "0x%08xu", ((u32)(op >> 20) & 0x7ffff) << 12 | ((u32)(op >> 25) & 0x80000000u));
+            W("((%s)%s)%s", bits, op & (1ULL << 49) ? " & 0x7fffffffu" : "", op & (1ULL << 45) ? " ^ 0x80000000u" : "");
+        } else {
+            return false;
+        }
+    }
+#undef W
+    emit(m, "    }\n  }\n");
+    return true;
+}
+
+static _Thread_local u64 compile_fail;
+
+static bool shader_to_msl(const Shader *shader, MslBuilder *m) {
+    emit(m, "%s", msl_prelude);
+    /* Body first (collects attributes and textures), then assemble around it. */
+    size_t body_start = m->len;
+    for (unsigned pc = 1; pc < shader->count; ++pc) {
+        if (!(pc & 3)) continue;
+        if (!compile_instruction(m, shader, pc)) { compile_fail = shader->words[pc]; return false; }
+    }
+    if (m->failed) return false;
+    size_t body_len = m->len - body_start;
+    char *body = malloc(body_len + 1);
+    if (!body) return false;
+    memcpy(body, m->out + body_start, body_len);
+    body[body_len] = 0;
+    m->len = body_start;
+    emit(m, "struct V {\n  float4 pos [[position]];\n  float iw [[center_no_perspective]];\n");
+    for (unsigned i = 0; i < VARYING_COMPONENTS; ++i)
+        if (m->attributes & (1u << i)) emit(m, "  float a%u [[center_no_perspective]];\n", i);
+    emit(m, "};\nvertex V vs(uint id [[vertex_id]], const device float *vb [[buffer(0)]], constant float2 &size [[buffer(1)]]) {\n"
+            "  const device float *v = vb + id * %uu;\n  V o;\n"
+            "  o.pos = float4(v[0] / size.x * 2.0f - 1.0f, 1.0f - v[1] / size.y * 2.0f, 0.0f, 1.0f);\n  o.iw = v[2];\n",
+         METAL_VERTEX_FLOATS);
+    for (unsigned i = 0; i < VARYING_COMPONENTS; ++i)
+        if (m->attributes & (1u << i)) emit(m, "  o.a%u = v[%u];\n", i, 3 + i);
+    emit(m, "  return o;\n}\n#define JUMP(x) { pc = (x); if ((pc & 3u) == 0u) ++pc; break; }\n"
+            "fragment float4 fs(V in [[stage_in]], constant float4 *info [[buffer(0)]],\n"
+            "                   const device uint *cbd [[buffer(1)]], constant uint2 *cbt [[buffer(2)]]");
+    for (unsigned k = 0; k < m->use_count; ++k)
+        emit(m, ", %s<float> t%u [[texture(%u)]], sampler s%u [[sampler(%u)]]",
+             m->uses[k].array ? "texture2d_array" : "texture2d", k, k, k, k);
+    emit(m, ") {\n");
+    for (unsigned r = 0; r < 255; ++r) emit(m, "  uint r%u = 0u;\n", r);
+    emit(m, "  bool p0 = false, p1 = false, p2 = false, p3 = false, p4 = false, p5 = false, p6 = false;\n"
+            "  bool carry = false; uint cc = 0u;\n  uint ss[32], bs[32]; uint sd = 0u, bd = 0u;\n"
+            "  uint pc = 1u;\n  for (uint steps = 0u; steps < 65536u; ++steps) {\n  switch (pc) {\n");
+    emit(m, "%s", body);
+    free(body);
+    emit(m, "  default: discard_fragment(); return float4(0.0f);\n  }\n  }\n"
+            "  discard_fragment(); return float4(0.0f);\n}\n");
+    return !m->failed;
+}
+
+/* Texture contents seen earlier in this submission. The guest CPU is stopped
+   while a submission runs, so a texture can only change through an engine
+   write or a Metal write-back, both of which call maxwell_draw_note_write. */
+enum { TEXTURE_MEMO = 128 };
+static struct { u64 address, bytes, layout, key; bool valid; } texture_memo[TEXTURE_MEMO];
+static unsigned texture_memo_next;
+
+void maxwell_draw_note_write(u64 address, u64 size) {
+    for (unsigned i = 0; i < TEXTURE_MEMO; ++i)
+        if (texture_memo[i].valid && address < texture_memo[i].address + texture_memo[i].bytes &&
+            texture_memo[i].address < address + size)
+            texture_memo[i].valid = false;
+}
+
+void maxwell_draw_new_submission(void) {
+    memset(texture_memo, 0, sizeof(texture_memo));
+}
+
+/* Decode a sampled texture into RGBA8 (byte formats) or RGBA32F (sRGB, BC, ASTC). */
+static bool metal_texture_from(const Texture *t, bool array, MaxwellMemory memory, void *context,
+                               MetalTexture *mt, void **owned) {
+    *owned = NULL;
+    memset(mt, 0, sizeof(*mt));
+    mt->wrap[0] = t->wrap[0];
+    mt->wrap[1] = t->wrap[1];
+    mt->linear_min_filter = t->linear_min_filter;
+    mt->linear_mag_filter = t->linear_mag_filter;
+    mt->normalized = t->normalized;
+    mt->array = array;
+    memcpy(mt->border, t->border, sizeof(mt->border));
+    if (t->constant) {
+        float *texel = malloc(16);
+        if (!texel) return false;
+        memcpy(texel, t->rgba, 16);
+        mt->width = mt->height = mt->layers = 1;
+        mt->float32 = true;
+        mt->normalized = true;
+        mt->linear_min_filter = mt->linear_mag_filter = false;
+        mt->wrap[0] = mt->wrap[1] = 0;
+        mt->key = metal_hash(texel, 16, 0xc0175a47ULL + array);
+        mt->data = *owned = texel;
+        return true;
+    }
+    if (t->wrap[0] == 3 || t->wrap[1] == 3) {
+        if (!metal_gpu_can_border(t->border)) return false;
+    }
+    bool compressed = t->format >= 0x24;
+    u32 rows = compressed ? (t->height + 3) / 4 : t->height;
+    u32 cols = compressed ? (t->width + 3) / 4 : t->width;
+    u32 layers = array ? t->layers : 1;
+    u64 layer_bytes;
+    if (t->linear_layout) layer_bytes = (u64)t->pitch * (rows - 1) + (u64)cols * t->bytes;
+    else {
+        u64 block_rows = 8u << t->block_height;
+        layer_bytes = (u64)t->pitch * (((u64)rows + block_rows - 1) & ~(block_rows - 1));
+    }
+    u64 stride = layers > 1 ? t->layer_stride : layer_bytes;
+    u64 total = (u64)(layers - 1) * stride + layer_bytes;
+    if (!total || total > 256ULL << 20) return false;
+    struct { u32 format, width, height, layers, pitch, block_height, source[4]; u8 linear, srgb, array; } layout = {
+        t->format, t->width, t->height, layers, t->pitch, t->block_height,
+        {t->source[0], t->source[1], t->source[2], t->source[3]}, t->linear_layout, t->srgb, array};
+    u64 layout_hash = metal_hash(&layout, sizeof(layout), 0x7e47u);
+    mt->width = t->width;
+    mt->height = t->height;
+    mt->layers = layers;
+    mt->float32 = compressed || t->srgb;
+    /* Same bytes as earlier in this submission and still on the GPU: no read, no hash. */
+    if (!metal_gpu_range_dirty(t->address, total))
+        for (unsigned i = 0; i < TEXTURE_MEMO; ++i)
+            if (texture_memo[i].valid && texture_memo[i].address == t->address &&
+                texture_memo[i].bytes == total && texture_memo[i].layout == layout_hash &&
+                metal_gpu_has_texture(texture_memo[i].key)) {
+                mt->key = texture_memo[i].key;
+                return true;
+            }
+    u8 *raw = malloc(total);
+    if (!raw) return false;
+    if (!memory(context, t->address, raw, total, false)) { free(raw); return false; }
+    mt->key = metal_hash(raw, total, layout_hash);
+    unsigned slot = texture_memo_next++ % TEXTURE_MEMO;
+    texture_memo[slot].address = t->address;
+    texture_memo[slot].bytes = total;
+    texture_memo[slot].layout = layout_hash;
+    texture_memo[slot].key = mt->key;
+    texture_memo[slot].valid = true;
+    if (metal_gpu_has_texture(mt->key)) { free(raw); return true; }
+    size_t texel_bytes = mt->float32 ? 16 : 4;
+    u8 *out = malloc((size_t)t->width * t->height * layers * texel_bytes);
+    if (!out) { free(raw); return false; }
+    bool ok = true;
+    for (u32 layer = 0; layer < layers && ok; ++layer) {
+        const u8 *base = raw + (u64)layer * stride;
+        u8 *dst = out + (size_t)layer * t->width * t->height * texel_bytes;
+        for (u32 y = 0; y < t->height && ok; ++y) {
+            for (u32 x = 0; x < t->width; ++x) {
+                u32 col = (compressed ? x / 4 : x) * t->bytes, row = compressed ? y / 4 : y;
+                u64 offset = t->linear_layout ? (u64)row * t->pitch + col :
+                             surface_block_linear_offset(col, row, t->pitch, t->block_height);
+                if (offset + t->bytes > layer_bytes) { ok = false; break; }
+                const u8 *block = base + offset;
+                u8 *texel = dst + ((size_t)y * t->width + x) * texel_bytes;
+                if (t->format == 0x40) {
+                    u8 pixels[16][4];
+                    if (!astc_decode_block(block, pixels)) { ok = false; break; }
+                    decode_texel(t, pixels[(y & 3) * 4 + (x & 3)], false, 0, 0, (float *)texel);
+                } else if (mt->float32) {
+                    decode_texel(t, block, compressed, x & 3, y & 3, (float *)texel);
+                } else {
+                    u8 source[8] = {0, 0, 0, 0, 0, 255, 0, 255};
+                    unsigned components = t->format == 0x07 ? 3 : t->bytes;
+                    for (unsigned i = 0; i < components && i < 4; ++i) source[i + 2] = block[i];
+                    for (unsigned c = 0; c < 4; ++c) texel[c] = source[t->source[c] & 7];
+                }
+            }
+        }
+    }
+    free(raw);
+    if (!ok) { free(out); return false; }
+    mt->data = *owned = out;
+    return true;
+}
+
+static void metal_reject(const char *why, const Shader *fragment, u64 detail) {
+    if (!getenv("SWITCHOS_TRACE_METAL")) return;
+    static u64 seen[256]; static unsigned n;
+    u64 key = fragment->words[1] ^ (fragment->count * 0x9e37ULL) ^ (u64)(uintptr_t)why;
+    for (unsigned i = 0; i < n; ++i) if (seen[i] == key) return;
+    if (n < 256) seen[n++] = key;
+    fprintf(stderr, "[METAL-REJECT] %s detail=%016llx shader_words=%u\n", why, (unsigned long long)detail, fragment->count);
+}
+
+static bool metal_try_draw(const u32 *reg, u32 count, ScreenVertex *vertices, const ClipVertex *clip_vertices,
+                           const bool *needs_clip, const bool *invalid, Viewport viewport,
+                           const MetalTarget *target, Shader *fragment, bool uniform_output, const u32 output[4],
+                           const Blend *blend, const MaxwellConstantBuffer *constants,
+                           MaxwellMemory memory, void *context) {
+    MetalDraw draw = {0};
+    char *msl = NULL;
+    u32 attributes = 0;
+    MetalTextureUse uses[8];
+    unsigned use_count = 0;
+    MetalTexture textures[8];
+    void *owned[8] = {0};
+    float *buffer = NULL;
+    u32 *cbuf = NULL;
+    bool ok = false;
+    if (uniform_output) {
+        for (unsigned i = 0; i < 4; ++i) draw.flat[i] = as_float(output[i]);
+    } else {
+        /* Translation metadata by shader hash: the MSL is only generated for a
+           shader Metal has not compiled yet. */
+        enum { MSL_CAPACITY = 4 << 20, SHADER_CACHE = 256 };
+        static struct { u64 key; u32 attributes, slots; MetalTextureUse uses[8]; unsigned use_count; bool valid, failed; }
+            shader_cache[SHADER_CACHE];
+        static unsigned shader_cache_next;
+        u64 shader_key = metal_hash(fragment->words, fragment->count * sizeof(u64), 0x5ade7u);
+        MslBuilder builder = {.uses = uses};
+        int cached = -1;
+        for (unsigned i = 0; i < SHADER_CACHE; ++i)
+            if (shader_cache[i].valid && shader_cache[i].key == shader_key) { cached = (int)i; break; }
+        if (cached >= 0 && shader_cache[cached].failed) goto done;
+        if (cached >= 0 && metal_gpu_has_shader(shader_key)) {
+            builder.attributes = shader_cache[cached].attributes;
+            builder.slots = shader_cache[cached].slots;
+            builder.use_count = shader_cache[cached].use_count;
+            memcpy(uses, shader_cache[cached].uses, sizeof(uses));
+            draw.msl = "";  /* compiled already; non-NULL selects the shader pipeline */
+        } else {
+            msl = malloc(MSL_CAPACITY);
+            if (!msl) goto done;
+            builder.out = msl;
+            builder.cap = MSL_CAPACITY;
+            compile_fail = 0;
+            unsigned slot_index = cached >= 0 ? (unsigned)cached : shader_cache_next++ % SHADER_CACHE;
+            if (!shader_to_msl(fragment, &builder)) {
+                metal_reject("shader compile", fragment, compile_fail);
+                shader_cache[slot_index].key = shader_key;
+                shader_cache[slot_index].valid = shader_cache[slot_index].failed = true;
+                goto done;
+            }
+            shader_cache[slot_index].key = shader_key;
+            shader_cache[slot_index].attributes = builder.attributes;
+            shader_cache[slot_index].slots = builder.slots;
+            shader_cache[slot_index].use_count = builder.use_count;
+            memcpy(shader_cache[slot_index].uses, uses, sizeof(uses));
+            shader_cache[slot_index].valid = true;
+            shader_cache[slot_index].failed = false;
+            draw.msl = msl;
+        }
+        attributes = builder.attributes;
+        use_count = builder.use_count;
+        draw.shader_key = shader_key;
+        unsigned slot = reg[METHOD(0x2608)] & 31;
+        for (unsigned k = 0; k < use_count; ++k) {
+            u32 handle;
+            Texture texture;
+            if (!read_constant_word(&constants[slot], uses[k].offset, &handle, memory, context) ||
+                !load_texture(&texture, handle, reg, memory, context) ||
+                !metal_texture_from(&texture, uses[k].array, memory, context, &textures[k], &owned[k])) {
+                metal_reject("texture", fragment, uses[k].offset);
+                goto done;
+            }
+        }
+        /* Constant buffers the shader reads, packed with a (word base, byte size) table. */
+        u32 total = 0;
+        for (unsigned i = 0; i < 32; ++i)
+            if ((builder.slots >> i) & 1) {
+                u32 size = constants[i].size > 0x10000 ? 0x10000 : constants[i].size & ~3u;
+                draw.cbuf_table[i][0] = total / 4;
+                draw.cbuf_table[i][1] = size;
+                total += size;
+            }
+        cbuf = malloc(total ? total : 4);
+        if (!cbuf) goto done;
+        for (unsigned i = 0; i < 32; ++i) {
+            u32 size = draw.cbuf_table[i][1];
+            u8 *dst = (u8 *)cbuf + draw.cbuf_table[i][0] * 4;
+            if (!((builder.slots >> i) & 1) || !size ||
+                memory(context, constants[i].address, dst, size, false)) continue;
+            /* Bound larger than its mapping: keep the readable prefix; reads past it
+               fail on the CPU and return zero on the GPU. */
+            u32 readable = 0;
+            for (u32 step = 4096; step >= 4; step /= 4)
+                while (readable + step <= size && memory(context, constants[i].address + readable, dst + readable, step, false))
+                    readable += step;
+            draw.cbuf_table[i][1] = readable;
+        }
+        draw.cbuf = cbuf;
+        draw.cbuf_bytes = total ? total : 4;
+        draw.textures = textures;
+        draw.texture_count = use_count;
+    }
+    buffer = malloc((size_t)(count / 3) * 8 * 3 * METAL_VERTEX_FLOATS * sizeof(float));
+    if (!buffer) goto done;
+    u32 emitted = 0;
+    ScreenVertex clipped[CLIPPED_VERTICES];
+    for (u32 i = 0; i + 2 < count; i += 3) {
+        if (invalid[i / 3]) continue;
+        const ScreenVertex *polygon = vertices + i;
+        unsigned corners = 3;
+        if (needs_clip[i / 3]) {
+            corners = clip_triangle(clip_vertices + i, viewport, clipped);
+            polygon = clipped;
+        }
+        for (unsigned j = 1; j + 1 < corners; ++j) {
+            const ScreenVertex *tri[3] = {&polygon[0], &polygon[j], &polygon[j + 1]};
+            if (triangle_culled(reg,tri[0],tri[1],tri[2])) continue;
+            for (unsigned v = 0; v < 3; ++v) {
+                float *out = buffer + (size_t)emitted++ * METAL_VERTEX_FLOATS;
+                out[0] = tri[v]->x;
+                out[1] = tri[v]->y;
+                out[2] = tri[v]->inv_w;
+                for (unsigned a = 0; a < METAL_VARYINGS; ++a)
+                    out[3 + a] = (attributes & tri[v]->varying_mask & (1u << a)) ?
+                                 as_float(tri[v]->varying[a]) * tri[v]->inv_w : 0.0f;
+            }
+        }
+    }
+    draw.vertices = buffer;
+    draw.vertex_count = emitted;
+    draw.blend = blend->enabled;
+    for (unsigned i = 0; i < 2; ++i) {
+        draw.blend_source[i] = blend->source[i];
+        draw.blend_dest[i] = blend->dest[i];
+    }
+    if (reg[METHOD(0x0e00)] & 1) {
+        u32 horizontal = reg[METHOD(0x0e04)], vertical = reg[METHOD(0x0e08)];
+        draw.scissor = true;
+        draw.scissor_x0 = horizontal & 0xffff;
+        draw.scissor_x1 = horizontal >> 16;
+        draw.scissor_y0 = vertical & 0xffff;
+        draw.scissor_y1 = vertical >> 16;
+    }
+    ok = !emitted || metal_gpu_draw(target, &draw);
+    if (!ok) metal_reject("metal draw", fragment, 0);
+done:
+    for (unsigned k = 0; k < 8; ++k) free(owned[k]);
+    free(buffer);
+    free(cbuf);
+    free(msl);
+    return ok;
+}
+
 const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 instance,
                                    const MaxwellConstantBuffer constants[5][32],
                                    MaxwellMemory memory, void *context, u64 *shader_fault, bool parallel) {
@@ -1584,9 +2707,9 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
     if (!count) return NULL;
     u32 first = reg[METHOD(indexed ? 0x17dc : 0x0d74)];
     if (!memory || (reg[METHOD(0x1618)] & ~0x0c000000u) != 4 || count % 3 || count > 3072 ||
-        first > UINT32_MAX-count || reg[METHOD(0x12cc)] ||
-        reg[METHOD(0x12ec)] || reg[METHOD(0x1380)] ||
-        reg[METHOD(0x1918)] || reg[METHOD(0x1308)] > 1)
+        first > UINT32_MAX-count || ((reg[METHOD(0x1538)] & 1) &&
+        (reg[METHOD(0x12cc)] || reg[METHOD(0x1380)])) ||
+        reg[METHOD(0x1308)] > 1)
         return "unsupported triangle draw state";
     u64 index_address = 0;
     unsigned index_bytes = 0;
@@ -1616,20 +2739,14 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
     const u32 *vp = reg+METHOD(0x0a00);
     float sx = as_float(vp[0]), sy = as_float(vp[1]);
     float tx = as_float(vp[3]), ty = as_float(vp[4]);
-    if (!isfinite(sx) || !isfinite(sy) || !isfinite(tx) || !isfinite(ty) || sx == 0 || sy == 0 ||
-        fabsf(sx)+fabsf(tx) > 16384 || fabsf(sy)+fabsf(ty) > 16384)
+    if (!isfinite(sx) || !isfinite(sy) || !isfinite(tx) || !isfinite(ty) ||
+        fabsf(sx)+fabsf(tx) > 16384 || fabsf(sy)+fabsf(ty) > 16384) {
+        if (getenv("SWITCHOS_TRACE_SHADER_OUTPUT") || getenv("SWITCHOS_TRACE_TEXTURE"))
+            fprintf(stderr,"[GPU] viewport scale=%g,%g offset=%g,%g\n",sx,sy,tx,ty);
         return "unsupported triangle viewport";
-
-    unsigned attr = reg[METHOD(0x1160)];
-    unsigned attribute_format = (attr >> 21) & 63;
-    unsigned attribute_bytes = attribute_format == 1 ? 16 : attribute_format == 2 ? 12 :
-                               attribute_format == 4 ? 8 : attribute_format == 0x12 ? 4 : 0;
-    if ((attr & 64) || !attribute_bytes || ((attr >> 27) & 7) != 7)
-        return "unsupported vertex stream attribute format";
-    const u32 *stream = reg+METHOD(0x1c00)+(attr & 15)*4;
-    u32 stride = stream[0] & 4095, offset = (attr >> 7) & 16383;
-    if ((attr & 16) || !(stream[0] & 4096) || stride < attribute_bytes || offset > stride-attribute_bytes)
-        return "invalid vertex stream";
+    }
+    /* A collapsed viewport produces no triangle coverage. */
+    if (sx == 0 || sy == 0) return NULL;
 
     u64 code = gpu_address(reg[METHOD(0x1608)],reg[METHOD(0x160c)]);
     const u32 *vs = reg+METHOD(0x2040), *ps = reg+METHOD(0x2140);
@@ -1652,7 +2769,6 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
                         (unsigned long long)programs[stage]->words[i]);
             }
     }
-    u64 vertex_base = gpu_address(stream[1],stream[2]);
     u64 target = gpu_address(rt[0],rt[1]);
     /* Prepare all positions before writing any pixels. A shader fault must
        leave the current draw's color target untouched. */
@@ -1661,7 +2777,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
     bool needs_clip[3072/3] = {0}, invalid[3072/3] = {0}, any_clipped = false;
     Viewport viewport = {sx,sy,tx,ty};
     for (u32 i = 0; i < count; ++i) {
-        u32 input[4] = {0, 0, 0, 0x3f800000}, position[4];
+        u32 position[4];
         u32 vertex_index = first + i;
         if (indexed) {
             u8 bytes[4] = {0};
@@ -1673,10 +2789,8 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
                 return "invalid base vertex";
             vertex_index = (u32)adjusted;
         }
-        if (!memory(context,vertex_base+(u64)vertex_index*stride+offset,(u8 *)input,attribute_bytes,false))
-            return "unmapped vertex input";
         vertices[i] = (ScreenVertex){0};
-        if (!execute_shader(&vertex,input,vertex_index,instance,position,shader_fault,constants[vertex_group],memory,context,&vertices[i],NULL,reg,NULL,NULL,NULL,NULL))
+        if (!execute_shader(&vertex,true,vertex_index,instance,position,shader_fault,constants[vertex_group],memory,context,&vertices[i],NULL,reg,NULL,NULL,NULL,NULL))
             return "unsupported vertex shader instruction or unbound constant buffer";
         float x = as_float(position[0]), y = as_float(position[1]);
         float z = as_float(position[2]), w = as_float(position[3]);
@@ -1693,9 +2807,8 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
                             fprintf(stderr,"[GPU-VERTEX] c3[%02x] %08x %g\n",j*4,word,as_float(word));
                     }
                 }
-                fprintf(stderr,"[GPU-VERTEX] draw=%x index=%u stream=%llx offset=%u stride=%u in=%g,%g,%g,%g clip=%g,%g,%g,%g\n",
-                        vs[1],vertex_index,(unsigned long long)vertex_base,offset,stride,
-                        as_float(input[0]),as_float(input[1]),as_float(input[2]),as_float(input[3]),x,y,z,w);
+                fprintf(stderr,"[GPU-VERTEX] draw=%x index=%u clip=%g,%g,%g,%g\n",
+                        vs[1],vertex_index,x,y,z,w);
                 ++traced;
             }
         }
@@ -1736,7 +2849,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
             GeometryExec geo = {.in_pos = ip, .in_var = iv, .in_mask = im, .input_count = in_per,
                                 .out = ov, .out_max = GS_MAX_OUT};
             u32 dummy[4]; TextureSet gstex = {0}; u64 gfault = 0;
-            if (!execute_shader(&gs,NULL,0,0,dummy,&gfault,constants[3],memory,context,NULL,NULL,reg,&gstex,NULL,NULL,&geo)) {
+            if (!execute_shader(&gs,false,0,0,dummy,&gfault,constants[3],memory,context,NULL,NULL,reg,&gstex,NULL,NULL,&geo)) {
                 *shader_fault = gfault; free(emit);
                 return "unsupported geometry shader instruction";
             }
@@ -1790,7 +2903,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
     u32 output[4];
     TextureSet textures = {0};
     bool uniform_output, discarded = false;
-    if (!execute_shader(&fragment,NULL,0,0,output,shader_fault,constants[fragment_group],memory,context,NULL,&input,reg,&textures,&uniform_output,&discarded,NULL)) {
+    if (!execute_shader(&fragment,false,0,0,output,shader_fault,constants[fragment_group],memory,context,NULL,&input,reg,&textures,&uniform_output,&discarded,NULL)) {
         if (getenv("SWITCHOS_TRACE_SHADERS")) {
             trace_texture(*shader_fault,reg,constants[fragment_group],memory,context);
             fprintf(stderr,"[GPU] blend registers %x %x %x %x %x %x %x %x\n",
@@ -1804,7 +2917,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
        no multithreading) to isolate rendering-correctness bugs from the fast paths. */
     bool no_gpu_opt = getenv("SWITCHOS_NO_GPU_OPT") != NULL;
     if (no_gpu_opt) { uniform_output = false; parallel = false; }
-    if (uniform_output && discarded) return NULL;
+    if (uniform_output && (discarded || !alpha_passes(reg,output[3]))) return NULL;
     Blend blend = {0};
     if (!load_blend(&blend,reg)) return "unsupported blend operation or coefficient";
     if (getenv("SWITCHOS_TRACE_SHADER_OUTPUT")) {
@@ -1813,6 +2926,18 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
                 vertices[1].x,vertices[1].y,vertices[2].x,vertices[2].y,
                 as_float(output[0]),as_float(output[1]),as_float(output[2]),as_float(output[3]),
                 blend.source[0],blend.dest[0],blend.source[1],blend.dest[1]);
+    }
+    if (metal_gpu_enabled() && !no_gpu_opt) {
+        MetalTarget metal_target = {target, width, height, pitch, block_height, tiled};
+        if ((uniform_output || !(reg[METHOD(0x12ec)] & 1)) &&
+            metal_try_draw(reg, count, vertices, clip_vertices, needs_clip, invalid, viewport, &metal_target,
+                           &fragment, uniform_output, output, &blend, constants[fragment_group], memory, context))
+            return NULL;
+        /* CPU fallback: bring a GPU-resident target back to guest memory first. */
+        metal_gpu_count_cpu_draw();
+        u32 block_rows = 8u << block_height;
+        u64 rows = tiled ? ((u64)height + block_rows - 1) & ~(u64)(block_rows - 1) : height;
+        if (!metal_gpu_sync(target, (u64)pitch * rows)) return "Metal target write-back failed";
     }
     u8 flat_row[4096*4];
     const u8 *overwrite = NULL;
@@ -1842,7 +2967,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
             bool unclipped = !(reg[METHOD(0x0e00)] & 1) ||
                 (!(horizontal & 0xffff) && !(vertical & 0xffff) &&
                  (horizontal >> 16) >= width && (vertical >> 16) >= height);
-            if (count == 6 && unclipped && !any_clipped && fullscreen_quad(vertices,width,height) && width*4 == pitch) {
+            if (count == 6 && !(reg[METHOD(0x1918)] & 1) && unclipped && !any_clipped && fullscreen_quad(vertices,width,height) && width*4 == pitch) {
                 u32 full_rows = tiled ? height & ~((8u << block_height)-1) : height;
                 u64 bytes = (u64)full_rows*pitch;
                 for (u64 offset = 0; offset < bytes;) {
@@ -1859,7 +2984,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
         }
     }
     FragmentProgram program;
-    const FragmentProgram *lowered = !no_gpu_opt && parallel && !uniform_output && lower_fragment(&fragment,&program) ? &program : NULL;
+    const FragmentProgram *lowered = !no_gpu_opt && parallel && !uniform_output && lower_fragment(&fragment,&program,constants[fragment_group],memory,context) ? &program : NULL;
     for (u32 i = 0; i < count; i += 3) {
         if (invalid[i/3]) continue;
         ScreenVertex *polygon = vertices+i;
@@ -1870,6 +2995,7 @@ const char *maxwell_draw_triangles(const u32 *reg, u32 count, bool indexed, u32 
         }
         for (unsigned j = 1; j+1 < corners; ++j) {
             ScreenVertex triangle[3] = {polygon[0],polygon[j],polygon[j+1]};
+            if (triangle_culled(reg,&triangle[0],&triangle[1],&triangle[2])) continue;
             if (!rasterize(triangle,width,height,pitch,tiled,block_height,output,target,reg,memory,context,
                            uniform_output ? NULL : &fragment,constants[fragment_group],shader_fault,&blend,&textures,
                            overwrite,lookup,parallel,lowered))

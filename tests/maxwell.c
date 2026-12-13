@@ -56,6 +56,72 @@ static int test_draw(void) {
     const u8 outside_color[4] = {0};
     if (memcmp(ram+1024,covered_color,4) || memcmp(ram+1024+15*4,outside_color,4)) return 8;
 
+    /* Starter uses a separate stream and enables depth testing without a
+       depth attachment during its transition into the time-zone screen. */
+    const u64 other_stream_vertex[] = {
+        0, 0xefd9ff800a07ff00ULL, 0xeff1ff800707ff00ULL, 0xe30000000007000fULL
+    };
+    memcpy(ram+80,other_stream_vertex,sizeof(other_stream_vertex));
+    u32 *reg = c.registers[0];
+    reg[0x1168/4] = reg[0x1160/4] | 1;
+    memcpy(reg+0x1c10/4,reg+0x1c00/4,3*sizeof(u32));
+    reg[0x12cc/4] = reg[0x12e8/4] = 1;
+    reg[0x1918/4] = 1;
+    reg[0x191c/4] = 0x900; /* The fixture is clockwise in screen coordinates. */
+    reg[0x1920/4] = 0x405;
+    memset(ram+1024,0,64);
+    if (maxwell_draw_triangles(reg,3,false,0,c.constants[0],
+                               triangle_memory,ram,&c.shader_fault,false) ||
+        memcmp(ram+1024,covered_color,4)) return 42;
+    reg[0x191c/4] = 0x901;
+    memset(ram+1024,0,64);
+    if (maxwell_draw_triangles(reg,3,false,0,c.constants[0],
+                               triangle_memory,ram,&c.shader_fault,false) ||
+        memcmp(ram+1024,outside_color,4)) return 43;
+    reg[0x1918/4] = reg[0x12cc/4] = reg[0x12e8/4] = 0;
+    memcpy(ram+80,vertex,sizeof(vertex));
+
+    /* Alpha at the reference fails GREATER and passes GEQUAL. */
+    reg[0x12ec/4] = 1;
+    reg[0x1310/4] = 0x3f800000;
+    reg[0x1314/4] = 0x204;
+    if (maxwell_draw_triangles(reg,3,false,0,c.constants[0],
+                               triangle_memory,ram,&c.shader_fault,false) ||
+        memcmp(ram+1024,outside_color,4)) return 44;
+    reg[0x1314/4] = 0x206;
+    if (maxwell_draw_triangles(reg,3,false,0,c.constants[0],
+                               triangle_memory,ram,&c.shader_fault,false) ||
+        memcmp(ram+1024,covered_color,4)) return 45;
+    reg[0x12ec/4] = 0;
+
+    /* The geometry shader copies the three input vertices into one output strip. */
+    const u64 geometry[] = {
+        0, 0x010000000007f008ULL, 0xefd984000707ff00ULL, 0xeff1ff800707ff00ULL,
+        0, 0xfbe000800ff70000ULL, 0x010000000017f008ULL, 0xefd984000707ff00ULL,
+        0, 0xeff1ff800707ff00ULL, 0xfbe000800ff70000ULL, 0x010000000027f008ULL,
+        0, 0xefd984000707ff00ULL, 0xeff1ff800707ff00ULL, 0xfbe000800ff70000ULL,
+        0, 0xfbe001000ff70000ULL, 0xe30000000007000fULL
+    };
+    memcpy(ram+2048+80,geometry,sizeof(geometry));
+    c.registers[0][0x2100/4] = 0x41;
+    c.registers[0][0x2104/4] = 2048;
+    memset(ram+1024,0,64);
+    if (maxwell_draw_triangles(c.registers[0],3,false,0,c.constants[0],
+                               triangle_memory,ram,&c.shader_fault,false) ||
+        memcmp(ram+1024,covered_color,4) || memcmp(ram+1024+15*4,outside_color,4))
+        return 26;
+    c.registers[0][0x2100/4] = 0;
+
+    /* A forward branch may skip an unconditional EXIT. */
+    const u64 skip_exit[] = {0,0xe24000000107000fULL,0xe30000000007000fULL,0,
+                              0,0x0103f8000007f000ULL,0x0103f8000007f003ULL,
+                              0xe30000000007000fULL};
+    memcpy(ram+256+80,skip_exit,sizeof(skip_exit));
+    const u8 solid_red[] = {255,0,0,255};
+    if (!maxwell_execute(&c,draw,sizeof(draw)/sizeof(draw[0]),triangle_memory,ram) ||
+        memcmp(ram+1024,solid_red,sizeof(solid_red))) return 28;
+    memcpy(ram+256+80,fragment,sizeof(fragment));
+
     /* The same triangle extends past the left clip plane. */
     const float crossing[][4] = {{-2,-1,0,1},{1,-1,0,1},{-2,1,0,1}};
     memcpy(ram+512,crossing,sizeof(crossing));
@@ -137,6 +203,28 @@ static int test_draw(void) {
     const u8 sampled[] = {96, 96, 96, 255};
     if (memcmp(ram+1024, sampled, sizeof(sampled))) return 22;
 
+    /* A BC1 texture carries both RGB565 colors and transparent texels. */
+    const u32 bc1_format = 0x58d24924;
+    const u8 bc1_red[] = {0x00,0xf8,0,0,0,0,0,0};
+    const u8 bc1_transparent[] = {0,0,0x00,0xf8,0xff,0xff,0xff,0xff};
+    memcpy(ram+1792,&bc1_format,sizeof(bc1_format));
+    memcpy(ram+2048,bc1_red,sizeof(bc1_red));
+    if (!maxwell_execute(&c,textured,sizeof(textured)/sizeof(textured[0]),triangle_memory,ram) ||
+        memcmp(ram+1024,solid_red,sizeof(solid_red))) return 46;
+    memcpy(ram+2048,bc1_transparent,sizeof(bc1_transparent));
+    if (!maxwell_execute(&c,textured,sizeof(textured)/sizeof(textured[0]),triangle_memory,ram) ||
+        memcmp(ram+1024,outside_color,sizeof(outside_color))) return 47;
+
+    /* ASTC LDR void-extent block sampled through the guest TIC swizzle. */
+    const u32 astc_format = 0x58d24940;
+    const u8 astc_block[16] = {0xfc,0xfd,0xff,0xff,0xff,0xff,0xff,0xff,
+                                0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff};
+    memcpy(ram+1792,&astc_format,sizeof(astc_format));
+    memcpy(ram+2048,astc_block,sizeof(astc_block));
+    const u8 red[] = {255,0,0,255};
+    if (!maxwell_execute(&c,textured,sizeof(textured)/sizeof(textured[0]),triangle_memory,ram) ||
+        memcmp(ram+1024,red,sizeof(red))) return 27;
+
     /* Compare both raster paths on a varying, blended, scissored tiled draw. */
     memcpy(ram+256+80,varying_fragment,sizeof(varying_fragment));
     memcpy(ram+256+80+6*sizeof(u64),&translucent_alpha,sizeof(translucent_alpha));
@@ -156,6 +244,24 @@ static int test_draw(void) {
     if (!maxwell_execute(&c,parallel_draw,sizeof(parallel_draw)/sizeof(parallel_draw[0]),triangle_memory,ram) ||
         memcmp(ram+serial_target,ram+parallel_target,target_bytes))
         return 24;
+
+    /* The preflight sample discards at the left edge. Pixels on the positive
+       side must still run the rest of the shader and read their constant. */
+    const u64 discard_fragment[] = {
+        0,0xe003ff890ff7ff03ULL,0x5bb383800ff70307ULL,0xe33000000000000fULL,
+        0,0x4c98078c00170000ULL,0x0103f8000007f003ULL,0xe30000000007000fULL
+    };
+    memcpy(ram+256+80,discard_fragment,sizeof(discard_fragment));
+    memset(ram+serial_target,0,target_bytes*2);
+    c.parallel_raster = false;
+    c.registers[0][0x1360/4] = 0;
+    c.registers[0][0x804/4] = serial_target;
+    if (!maxwell_execute(&c,bind_and_draw,sizeof(bind_and_draw)/sizeof(bind_and_draw[0]),triangle_memory,ram))
+        return 29;
+    c.parallel_raster = true;
+    if (!maxwell_execute(&c,parallel_draw,sizeof(parallel_draw)/sizeof(parallel_draw[0]),triangle_memory,ram) ||
+        memcmp(ram+serial_target,ram+parallel_target,target_bytes) ||
+        !memchr(ram+serial_target,128,target_bytes)) return 30;
     return 0;
 }
 

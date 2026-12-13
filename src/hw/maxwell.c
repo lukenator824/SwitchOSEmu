@@ -1,5 +1,6 @@
 #include "maxwell.h"
 #include "surface.h"
+#include "metal_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,18 @@ typedef struct {
     MaxwellMemory memory;
     void *context;
 } Execution;
+
+/* With Metal on, color targets can be newer on the GPU than in guest memory.
+   Every engine access goes through this wrapper, which writes back any
+   GPU-modified target the range touches before the access happens. */
+typedef struct { MaxwellMemory memory; void *context; } MemoryWrap;
+
+static bool synced_memory(void *context, u64 address, u8 *data, size_t size, bool write) {
+    MemoryWrap *wrap = context;
+    if (!metal_gpu_sync(address, size)) return false;
+    if (write) maxwell_draw_note_write(address, size);
+    return wrap->memory(wrap->context, address, data, size, write);
+}
 
 static bool fail(MaxwellChannel *c, u32 sub, u32 method, const char *error) {
     c->error = error;
@@ -65,6 +78,15 @@ static bool clear_color(Execution *e, u32 sub, u32 value) {
     for (size_t i = 0; i < sizeof(block); i += 4) memcpy(block+i,rgba,4);
     u64 address = (u64)(rt[0] & 255) << 32 | rt[1];
     if (address + bytes > (1ULL << 40)) return false;
+    if (format == 0xd5 && metal_gpu_enabled()) {
+        /* Same shape the draw path uses; clears a GPU-resident target in place. */
+        MetalTarget metal_target = {address, linear ? width / 4 : width, height, (u32)pitch, block_height_log2, !linear};
+        bool scissored = (control & 0x100) && (reg[METHOD(0x0e00)] & 1);
+        u32 horizontal = reg[METHOD(0x0e04)], vertical = reg[METHOD(0x0e08)];
+        if (metal_gpu_clear(&metal_target, rgba, scissored, horizontal & 0xffff, vertical & 0xffff,
+                            horizontal >> 16, vertical >> 16))
+            return true;
+    }
     if ((control & 0x100) && (reg[METHOD(0x0e00)] & 1)) {
         u32 horizontal = reg[METHOD(0x0e04)], vertical = reg[METHOD(0x0e08)];
         u32 x0 = horizontal & 0xffff, x1 = horizontal >> 16;
@@ -156,42 +178,22 @@ static bool engine_method(Execution *e, u32 sub, u32 method, u32 value) {
         case METHOD(0x0d78): case METHOD(0x17e0): {
             bool indexed = method == METHOD(0x17e0);
             ++c->draw_stats.submitted;
-            if ((reg[METHOD(0x2100)] & 1) && !getenv("SWITCHOS_RENDER_GEOM")) {
-                /* Keep subsequent draws and fences running when a draw needs the geometry stage. */
-                ++c->draw_stats.skipped_geometry;
-                if (getenv("SWITCHOS_GPU_STATS") || getenv("SWITCHOS_TRACE_SHADER_OUTPUT"))
-                    fprintf(stderr,"[GPU] Skipped draw using unsupported geometry shader at 0x%x (count=%u topology=%08x)\n",
-                            reg[METHOD(0x2104)], value, reg[METHOD(0x1618)]);
-                if (getenv("SWITCHOS_TRACE_GEOM")) {
-                    static u32 dumped[8]; static unsigned dn;
-                    u32 off = reg[METHOD(0x2104)]; bool seen = false;
-                    for (unsigned k=0;k<dn;k++) if (dumped[k]==off) seen=true;
-                    if (!seen && dn < 8) {
-                        dumped[dn++] = off;
-                        u64 code = (u64)(reg[METHOD(0x1608)] & 255) << 32 | reg[METHOD(0x160c)];
-                        u64 addr = code + off;
-                        u8 sph[80];
-                        if (e->memory(e->context, addr, sph, 80, false)) {
-                            fprintf(stderr,"[GPU-GEOM] shader 0x%x SPH:", off);
-                            for (unsigned b=0;b<80;++b) fprintf(stderr," %02x", sph[b]);
-                            fprintf(stderr,"\n");
-                        }
-                        fprintf(stderr,"[GPU-GEOM] shader 0x%x SPH+instructions:\n", off);
-                        for (unsigned w=0; w<1024; ++w) {
-                            if ((w & 3)==0) continue;
-                            u64 ins=0;
-                            if (!e->memory(e->context, addr+80+w*8, (u8*)&ins, 8, false)) break;
-                            fprintf(stderr,"[GPU-GEOM] %u %016llx\n", w, (unsigned long long)ins);
-                            if (ins == 0xe30000000007000fULL) break;
-                        }
-                    }
-                }
-                break;
-            }
             const char *error = maxwell_draw_triangles(reg,value,indexed,c->instance[sub],c->constants[sub],
                                                         e->memory,e->context,&c->shader_fault,c->parallel_raster);
+            if (error && (reg[METHOD(0x2100)] & 1)) {
+                /* A geometry-stage draw that can't be rendered yet must never abort
+                   the whole frame — skip just this draw so the rest of the UI still
+                   renders. (Matches the pre-geometry behaviour; no regression.) */
+                ++c->draw_stats.skipped_geometry;
+                if (getenv("SWITCHOS_GPU_STATS") || getenv("SWITCHOS_TRACE_SHADER_OUTPUT"))
+                    fprintf(stderr,"[GPU] Geometry draw fell back to skip at 0x%x: %s (fault=%016llx)\n",
+                            reg[METHOD(0x2104)], error, (unsigned long long)c->shader_fault);
+                break;
+            }
             if (error) {
                 ++c->draw_stats.failed;
+                fprintf(stderr, "[GPU] error=\"%s\" shader_fault=%016llx geom=%u\n",
+                        error, (unsigned long long)c->shader_fault, (reg[METHOD(0x2100)] & 1) != 0);
                 fprintf(stderr, "[GPU] draw count=%u topology=%08x index=%08x:%08x limit=%08x:%08x type=%x first=%u base=%x state=%x,%x,%x,%x,%x,%x,%x\n",
                         value, reg[METHOD(0x1618)], reg[METHOD(0x17c8)], reg[METHOD(0x17cc)],
                         reg[METHOD(0x17d0)], reg[METHOD(0x17d4)], reg[METHOD(0x17d8)],
@@ -357,7 +359,10 @@ static bool dispatch(Execution *e, u32 sub, u32 method, u32 value) {
 
 bool maxwell_execute(MaxwellChannel *c, const u32 *words, size_t count,
                      MaxwellMemory memory, void *context) {
-    Execution e = {c, memory, context};
+    MemoryWrap wrap = {memory, context};
+    bool metal = metal_gpu_enabled();
+    if (metal) metal_gpu_bind_memory(memory, context);
+    Execution e = {c, metal ? synced_memory : memory, metal ? (void *)&wrap : context};
     for (size_t i = 0; i < count; ++i) {
         u32 word = words[i];
         if (c->remaining) {
@@ -388,7 +393,21 @@ bool maxwell_execute(MaxwellChannel *c, const u32 *words, size_t count,
 }
 
 bool maxwell_finish(MaxwellChannel *c, MaxwellMemory memory, void *context) {
-    Execution e = {c, memory, context};
+    MemoryWrap wrap = {memory, context};
+    bool metal = metal_gpu_enabled();
+    if (metal) metal_gpu_bind_memory(memory, context);
+    Execution e = {c, metal ? synced_memory : memory, metal ? (void *)&wrap : context};
     if (c->remaining) return fail(c, c->subchannel, c->method, "truncated FIFO packet");
-    return finish_macro(&e);
+    if (!finish_macro(&e)) return false;
+    /* End of a guest submission: guest memory must hold every rendered pixel,
+       and the guest CPU may change textures before the next one. */
+    if (metal) {
+        static int eager = -1;
+        if (eager < 0) eager = getenv("SWITCHOS_METAL_EAGER") != NULL;
+        bool flushed = eager ? metal_gpu_flush() : (metal_gpu_submit(), true);
+        metal_gpu_bind_memory(NULL, NULL);  /* the context ends with this submission */
+        if (!flushed) return fail(c, 0, 0, "Metal write-back failed");
+    }
+    maxwell_draw_new_submission();
+    return true;
 }

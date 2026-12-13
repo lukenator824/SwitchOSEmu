@@ -8,16 +8,34 @@ static SDL_Renderer *s_renderer;
 static SDL_Texture  *s_texture;
 static int s_width, s_height;
 static bool s_attached, s_controller_configured;
+static bool touch_down, touch_pressed, touch_published;
+static int touch_x, touch_y;
 static u64 s_held_buttons, s_pressed_buttons;
+/* Guest HID can be sampled several times between applet input updates. Keep a
+   new press visible through the next complete rendered frame. */
+static u64 presses_this_frame, presses_last_frame;
 
-u64 display_controller_input(bool *attached) {
+static bool home_pressed;
+
+bool display_take_home_press(void) {
+    bool pressed = home_pressed;
+    home_pressed = false;
+    return pressed;
+}
+
+bool display_controller_attached(void) {
     if (!s_controller_configured) {
         const char *initial = getenv("SWITCHOS_ATTACH_JOYCONS");
         s_attached = initial && initial[0] == '1' && !initial[1];
         s_controller_configured = true;
     }
-    *attached = s_attached;
-    u64 buttons = s_held_buttons | s_pressed_buttons;
+    return s_attached;
+}
+
+u64 display_controller_input(bool *attached) {
+    *attached = display_controller_attached();
+    presses_this_frame |= s_pressed_buttons;
+    u64 buttons = s_held_buttons | presses_this_frame | presses_last_frame;
     s_pressed_buttons = 0;
     /* Debug: pulse D-pad Down/Up to force controller-navigation focus so the
        selection cursor is exercised without a human at the keyboard. */
@@ -27,7 +45,29 @@ u64 display_controller_input(bool *attached) {
         static unsigned t;
         if ((t++ % 60) < 20) buttons |= (1ULL << 15);
     }
+    /* Debug autopilot: tap A every two seconds of polls so setup advances unattended. */
+    if (getenv("SWITCHOS_AUTOPILOT")) {
+        static unsigned a;
+        if ((a++ % 120) < 6) buttons |= 1ULL;
+    }
     return buttons;
+}
+
+bool display_touch_input(u32 width, u32 height, u32 *x, u32 *y, u32 *attributes) {
+    if (!s_window || !width || !height) return false;
+    bool active = touch_down || touch_pressed;
+    if (!active && !touch_published) return false;
+    int w, h;
+    SDL_GetWindowSize(s_window,&w,&h);
+    if (w <= 0 || h <= 0) return false;
+    int px = touch_x < 0 ? 0 : touch_x >= w ? w-1 : touch_x;
+    int py = touch_y < 0 ? 0 : touch_y >= h ? h-1 : touch_y;
+    *x = (u64)px*width/w;
+    *y = (u64)py*height/h;
+    *attributes = !touch_published ? 1 : !active ? 2 : 0;
+    touch_pressed = false;
+    touch_published = active;
+    return true;
 }
 
 int display_init(int width, int height, const char *title) {
@@ -75,6 +115,8 @@ void display_update(const u8 *framebuffer, int width, int height) {
     static bool captured;
     static unsigned long frame_number;
     ++frame_number;
+    presses_last_frame = presses_this_frame;
+    presses_this_frame = 0;
     if (getenv("SWITCHOS_FPS")) {
         static Uint32 fps_base; static unsigned fps_count;
         Uint32 now = SDL_GetTicks();
@@ -109,30 +151,47 @@ void display_update(const u8 *framebuffer, int width, int height) {
     SDL_RenderPresent(s_renderer);
 }
 
-bool display_poll_events(void) {
+bool display_poll_events(bool *input_changed) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT)
             return false;
         if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE)
             return false;
-        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
-            s_held_buttons = s_pressed_buttons = 0;
+        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            s_held_buttons = s_pressed_buttons = presses_this_frame = presses_last_frame = 0;
+            touch_down = touch_pressed = false;
+            if (input_changed) *input_changed = true;
+        }
+        if ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) &&
+            e.button.button == SDL_BUTTON_LEFT) {
+            touch_x = e.button.x;
+            touch_y = e.button.y;
+            touch_down = e.type == SDL_MOUSEBUTTONDOWN;
+            if (touch_down) touch_pressed = true;
+            if (input_changed) *input_changed = true;
+        }
+        if (e.type == SDL_MOUSEMOTION && touch_down) {
+            touch_x = e.motion.x;
+            touch_y = e.motion.y;
+        }
         if ((e.type != SDL_KEYDOWN && e.type != SDL_KEYUP) || e.key.repeat) continue;
         u64 button;
         switch (e.key.keysym.sym) {
             case SDLK_F1: {
                 if (e.type == SDL_KEYDOWN) {
-                    if (!s_controller_configured) {
-                        bool attached;
-                        display_controller_input(&attached);
-                    }
-                    s_attached = !s_attached;
-                    s_held_buttons = s_pressed_buttons = 0;
+                    s_attached = !display_controller_attached();
+                    if (input_changed) *input_changed = true;
+                    s_held_buttons = s_pressed_buttons = presses_this_frame = presses_last_frame = 0;
                     printf("[INPUT] Virtual Joy-Con pair %s\n",s_attached ? "attached" : "detached");
                 }
                 continue;
             }
+            case SDLK_HOME:
+            case SDLK_h:
+                if (e.type == SDL_KEYDOWN) home_pressed = true;
+                continue;
+            case SDLK_KP_ENTER:
             case SDLK_RETURN: button = 1ULL << 0; break;
             case SDLK_BACKSPACE: button = 1ULL << 1; break;
             case SDLK_x: button = 1ULL << 2; break;
@@ -143,6 +202,7 @@ bool display_poll_events(void) {
             case SDLK_DOWN: button = 1ULL << 15; break;
             default: continue;
         }
+        if (input_changed) *input_changed = true;
         if (e.type == SDL_KEYDOWN) {
             s_held_buttons |= button;
             s_pressed_buttons |= button;

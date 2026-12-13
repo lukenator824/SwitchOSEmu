@@ -659,6 +659,34 @@ static u8 aes_sub_byte(u8 value) {
     return result ^ 0x63;
 }
 
+static u64 vector_lane(const u8 *reg, unsigned index, unsigned bytes) {
+    u64 value = 0;
+    memcpy(&value, reg + index * bytes, bytes);
+    return value;
+}
+
+static s64 signed_vector_lane(const u8 *reg, unsigned index, unsigned bytes) {
+    unsigned shift = 64 - 8 * bytes;
+    return (s64)(vector_lane(reg, index, bytes) << shift) >> shift;
+}
+
+static void put_vector_lane(u8 *reg, unsigned index, unsigned bytes, u64 value) {
+    memcpy(reg + index * bytes, &value, bytes);
+}
+
+static u64 signed_vector_saturate(Arm64Cpu *cpu, __int128_t value, unsigned bytes) {
+    __int128_t limit = ((__int128_t)1) << (bytes * 8 - 1);
+    if (value >= limit) {
+        cpu->fpsr |= 1u << 27;
+        return (u64)(limit-1);
+    }
+    if (value < -limit) {
+        cpu->fpsr |= 1u << 27;
+        return (u64)-limit;
+    }
+    return (u64)value;
+}
+
 static int exec_simd(Arm64Cpu *cpu, u32 insn) {
     u32 rd = get_rd(insn);
     u32 rn = get_rn(insn);
@@ -713,12 +741,14 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
         memcpy(cpu->v[rd],result,16);
         return 0;
     }
-    if ((insn & 0xfffffc00u) == 0x1e214000u) { /* FNEG Sd, Sn */
-        u32 bits;
-        memcpy(&bits, cpu->v[rn], sizeof(bits));
-        bits ^= 0x80000000u;
+    u32 scalar_unary = insn & 0xffbffc00u;
+    if (scalar_unary == 0x1e214000u || scalar_unary == 0x1e20c000u) { /* FNEG / FABS */
+        unsigned bytes = (insn & (1u << 22)) ? 8 : 4;
+        u64 bits = vector_lane(cpu->v[rn], 0, bytes);
+        u64 sign = 1ULL << (bytes * 8 - 1);
+        bits = scalar_unary == 0x1e214000u ? bits ^ sign : bits & ~sign;
         memset(cpu->v[rd], 0, 16);
-        memcpy(cpu->v[rd], &bits, sizeof(bits));
+        put_vector_lane(cpu->v[rd], 0, bytes, bits);
         return 0;
     }
     if ((insn & 0xbfbffc00u) == 0x2ea0f800u) { /* FNEG vector, .2S/.4S/.2D */
@@ -731,17 +761,20 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
         memcpy(cpu->v[rd],result,sizeof(result));
         return 0;
     }
-    u32 zip = insn & 0xbf20fc00u;
-    if (zip == 0x0e003800u || zip == 0x0e007800u) {
+    u32 permutation = insn & 0xbf20fc00u;
+    bool transpose = permutation == 0x0e002800u || permutation == 0x0e006800u;
+    if (transpose || permutation == 0x0e003800u || permutation == 0x0e007800u) {
         unsigned bytes = 1u << ((insn >> 22) & 3);
         unsigned lanes = vector_bytes / bytes;
         if (lanes < 2) return -1;
-        unsigned start = zip == 0x0e007800u ? lanes/2 : 0;
+        bool second = (insn & (1u << 14)) != 0;
+        unsigned stride = transpose ? 2 : 1;
+        unsigned start = second ? (transpose ? 1 : lanes / 2) : 0;
         u8 result[16] = {0};
         u32 rm = get_rm(insn);
         for (unsigned i = 0; i < lanes/2; ++i) {
-            memcpy(result+2*i*bytes,cpu->v[rn]+(start+i)*bytes,bytes);
-            memcpy(result+(2*i+1)*bytes,cpu->v[rm]+(start+i)*bytes,bytes);
+            memcpy(result+2*i*bytes,cpu->v[rn]+(start+i*stride)*bytes,bytes);
+            memcpy(result+(2*i+1)*bytes,cpu->v[rm]+(start+i*stride)*bytes,bytes);
         }
         memcpy(cpu->v[rd],result,sizeof(result));
         return 0;
@@ -765,7 +798,67 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
         }
         return 0;
     }
-    if (vector_op == 0x0ea01c00u || vector_op == 0x0e201c00u || vector_op == 0x0ea08400u ||
+    /* ADD, SUB and MUL wrap independently within each integer lane. */
+    u32 integer_op = insn & 0xbf20fc00u;
+    if (integer_op == 0x0e200c00u) { /* SQADD */
+        unsigned bytes = 1u << ((insn >> 22) & 3);
+        if (bytes == 8 && vector_bytes == 8) return -1;
+        u8 result[16] = {0};
+        for (unsigned i = 0; i < vector_bytes / bytes; ++i) {
+            __int128_t a = signed_vector_lane(cpu->v[rn], i, bytes);
+            s64 b = signed_vector_lane(cpu->v[get_rm(insn)], i, bytes);
+            put_vector_lane(result, i, bytes, signed_vector_saturate(cpu,a+b,bytes));
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if ((insn & 0xbfe08400u) == 0x2e000000u) { /* EXT */
+        unsigned offset = (insn >> 11) & 15;
+        if (offset >= vector_bytes) return -1;
+        u8 result[16] = {0};
+        memcpy(result, cpu->v[rn]+offset, vector_bytes-offset);
+        memcpy(result+vector_bytes-offset, cpu->v[get_rm(insn)], offset);
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if ((insn & 0xbf3ffc00u) == 0x0e31b800u) { /* ADDV */
+        unsigned bytes = 1u << ((insn >> 22) & 3);
+        if (bytes == 8 || (bytes == 4 && vector_bytes == 8)) return -1;
+        u64 sum = 0;
+        for (unsigned i = 0; i < vector_bytes / bytes; ++i)
+            sum += vector_lane(cpu->v[rn], i, bytes);
+        memset(cpu->v[rd], 0, 16);
+        put_vector_lane(cpu->v[rd], 0, bytes, sum);
+        return 0;
+    }
+    if (integer_op == 0x0e20c000u) { /* SMULL / SMULL2 with vector operands */
+        unsigned bytes = 1u << ((insn >> 22) & 3);
+        if (bytes == 8) return -1;
+        unsigned lanes = 8 / bytes, start = vector_bytes == 16 ? lanes : 0;
+        u8 result[16];
+        for (unsigned i = 0; i < lanes; ++i) {
+            s64 a = signed_vector_lane(cpu->v[rn], start+i, bytes);
+            s64 b = signed_vector_lane(cpu->v[get_rm(insn)], start+i, bytes);
+            put_vector_lane(result, i, 2*bytes, (u64)(a*b));
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if (integer_op == 0x0e208400u || integer_op == 0x2e208400u || integer_op == 0x0e209c00u) {
+        unsigned bytes = 1u << ((insn >> 22) & 3);
+        if (bytes == 8 && (vector_bytes == 8 || integer_op == 0x0e209c00u)) return -1;
+        u8 result[16] = {0};
+        for (unsigned i = 0; i < vector_bytes / bytes; ++i) {
+            u64 a = vector_lane(cpu->v[rn], i, bytes);
+            u64 b = vector_lane(cpu->v[get_rm(insn)], i, bytes);
+            u64 value = integer_op == 0x0e208400u ? a + b :
+                        integer_op == 0x2e208400u ? a - b : a * b;
+            put_vector_lane(result, i, bytes, value);
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if (vector_op == 0x0ea01c00u || vector_op == 0x0e201c00u ||
         vector_op == 0x2ea03c00u || vector_op == 0x2ea06400u) {
         u32 rm = get_rm(insn);
         u8 result[16] = {0};
@@ -780,8 +873,7 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
                 u32 a, b, value;
                 memcpy(&a, cpu->v[rn] + i, 4);
                 memcpy(&b, cpu->v[rm] + i, 4);
-                if (vector_op == 0x0ea08400u) value = a + b;
-                else if (vector_op == 0x2ea03c00u) value = a >= b ? UINT32_MAX : 0;
+                if (vector_op == 0x2ea03c00u) value = a >= b ? UINT32_MAX : 0;
                 else value = a > b ? a : b;
                 memcpy(result + i, &value, 4);
             }
@@ -835,16 +927,130 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
             memcpy(cpu->v[rd] + i, &value, 4);
         return 0;
     }
-    /* SMULL/SMULL2 with a 32-bit indexed source element. */
-    if ((insn & 0xbfc0f400u) == 0x0f80a000u) {
-        unsigned lane = ((insn >> 20) & 1) | ((insn >> 10) & 2);
-        unsigned half = (insn >> 30) & 1;
-        s32 multiplier, elements[2];
-        s64 products[2];
-        memcpy(&multiplier, cpu->v[get_rm(insn)] + lane * 4, 4);
-        memcpy(elements, cpu->v[rn] + half * 8, sizeof(elements));
-        for (unsigned i = 0; i < 2; ++i) products[i] = (s64)elements[i] * multiplier;
-        memcpy(cpu->v[rd], products, sizeof(products));
+    /* MOVI and MVNI with halfword or byte lanes. */
+    bool immediate_half = (insn & 0x9ff8dc00u) == 0x0f008400u;
+    if (immediate_half || (insn & 0xbff8fc00u) == 0x0f00e400u) {
+        unsigned bytes = immediate_half ? 2 : 1;
+        u32 value = ((insn >> 11) & 0xe0) | ((insn >> 5) & 31);
+        if (immediate_half && (insn & (1u << 13))) value <<= 8;
+        if (insn & (1u << 29)) value = ~value;
+        memset(cpu->v[rd], 0, 16);
+        for (unsigned i = 0; i < vector_bytes / bytes; ++i)
+            put_vector_lane(cpu->v[rd], i, bytes, value);
+        return 0;
+    }
+    /* SMULL, SMLAL and SMLSL, including their upper-half indexed variants. */
+    u32 long_op = insn & 0xbf00f400u;
+    if (long_op == 0x0f00d000u) { /* SQRDMULH by element */
+        unsigned size = (insn >> 22) & 3;
+        if (size != 1 && size != 2) return -1;
+        unsigned bytes = 1u << size;
+        unsigned lane = ((insn >> 10) & 2) | ((insn >> 21) & 1);
+        unsigned rm = get_rm(insn);
+        if (size == 1) {
+            lane = (lane << 1) | (rm >> 4);
+            rm &= 15;
+        }
+        s64 b = signed_vector_lane(cpu->v[rm], lane, bytes);
+        unsigned shift = bytes*8-1;
+        u8 result[16] = {0};
+        for (unsigned i = 0; i < vector_bytes / bytes; ++i) {
+            s64 a = signed_vector_lane(cpu->v[rn], i, bytes);
+            s64 rounded = (a*b + (1LL << (shift-1))) >> shift;
+            put_vector_lane(result, i, bytes, signed_vector_saturate(cpu,rounded,bytes));
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if (long_op == 0x0f00a000u || long_op == 0x0f002000u || long_op == 0x0f006000u) {
+        unsigned size = (insn >> 22) & 3;
+        if (size != 1 && size != 2) return -1;
+        unsigned bytes = 1u << size, lanes = 8 / bytes;
+        unsigned source_start = vector_bytes == 16 ? lanes : 0;
+        unsigned lane = ((insn >> 10) & 2) | ((insn >> 21) & 1);
+        unsigned rm = get_rm(insn);
+        if (size == 1) {
+            lane = (lane << 1) | (rm >> 4);
+            rm &= 15;
+        }
+        s64 multiplier = signed_vector_lane(cpu->v[rm], lane, bytes);
+        u8 result[16];
+        for (unsigned i = 0; i < lanes; ++i) {
+            u64 product = (u64)(signed_vector_lane(cpu->v[rn], source_start+i, bytes) * multiplier);
+            if (long_op != 0x0f00a000u) {
+                u64 accumulator = vector_lane(cpu->v[rd], i, 2*bytes);
+                product = long_op == 0x0f002000u ? accumulator + product : accumulator - product;
+            }
+            put_vector_lane(result, i, 2*bytes, product);
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if (integer_op == 0x2e201000u) { /* UADDW / UADDW2 */
+        unsigned bytes = 1u << ((insn >> 22) & 3);
+        if (bytes == 8) return -1;
+        unsigned lanes = 8 / bytes, start = vector_bytes == 16 ? lanes : 0;
+        u8 result[16];
+        for (unsigned i = 0; i < lanes; ++i) {
+            u64 a = vector_lane(cpu->v[rn], i, 2*bytes);
+            u64 b = vector_lane(cpu->v[get_rm(insn)], start+i, bytes);
+            put_vector_lane(result, i, 2*bytes, a+b);
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    u32 shift_op = insn & 0xbf80fc00u;
+    if (shift_op == 0x0f00a400u || shift_op == 0x0f008c00u ||
+        shift_op == 0x0f002400u || shift_op == 0x0f000400u) {
+        unsigned immediate = (insn >> 16) & 127;
+        if (immediate < 8) return -1;
+        unsigned bits = 1u << (31 - __builtin_clz(immediate));
+        unsigned bytes = bits / 8;
+        u8 result[16] = {0};
+        if (shift_op == 0x0f00a400u) { /* SSHLL / SSHLL2 */
+            if (bits == 64) return -1;
+            unsigned lanes = 8 / bytes;
+            unsigned start = vector_bytes == 16 ? lanes : 0;
+            for (unsigned i = 0; i < lanes; ++i) {
+                u64 value = (u64)signed_vector_lane(cpu->v[rn], start+i, bytes);
+                put_vector_lane(result, i, 2*bytes, value << (immediate-bits));
+            }
+        } else {
+            unsigned shift = 2*bits-immediate;
+            if (shift_op == 0x0f008c00u) { /* RSHRN / RSHRN2 */
+                if (bits == 64) return -1;
+                unsigned start = vector_bytes == 16 ? 8 / bytes : 0;
+                if (start) memcpy(result, cpu->v[rd], 8);
+                for (unsigned i = 0; i < 8 / bytes; ++i) {
+                    u64 value = vector_lane(cpu->v[rn], i, 2*bytes);
+                    put_vector_lane(result, start+i, bytes, (value >> shift) + ((value >> (shift-1)) & 1));
+                }
+            } else { /* SSHR / SRSHR */
+                if (bytes == 8 && vector_bytes == 8) return -1;
+                for (unsigned i = 0; i < vector_bytes / bytes; ++i) {
+                    s64 value = signed_vector_lane(cpu->v[rn], i, bytes);
+                    s64 shifted = shift == 64 ? -(value < 0) : value >> shift;
+                    if (shift_op == 0x0f002400u) shifted += (s64)(((u64)value >> (shift-1)) & 1);
+                    put_vector_lane(result, i, bytes, shifted);
+                }
+            }
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
+        return 0;
+    }
+    if ((insn & 0xbf3ffc00u) == 0x2e212800u) { /* SQXTUN / SQXTUN2 */
+        unsigned bytes = 1u << ((insn >> 22) & 3);
+        if (bytes == 8) return -1;
+        unsigned lanes = 8 / bytes, start = vector_bytes == 16 ? lanes : 0;
+        s64 max = (1ULL << (8*bytes)) - 1;
+        u8 result[16] = {0};
+        if (start) memcpy(result, cpu->v[rd], 8);
+        for (unsigned i = 0; i < lanes; ++i) {
+            s64 value = signed_vector_lane(cpu->v[rn], i, 2*bytes);
+            if (value < 0 || value > max) cpu->fpsr |= 1u << 27;
+            put_vector_lane(result, start+i, bytes, value < 0 ? 0 : value > max ? max : value);
+        }
+        memcpy(cpu->v[rd], result, sizeof(result));
         return 0;
     }
     /* SQRSHRN/SQRSHRN2 from 64-bit signed lanes to 32-bit signed lanes. */
@@ -866,6 +1072,21 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
     }
     /* FCVTZU from a single-precision source to a 32- or 64-bit unsigned integer. */
     u32 conversion = insn & 0xfffffc00u;
+    if (conversion == 0x5ea1b800u) { /* FCVTZS Sd, Sn */
+        float value;
+        s32 integer;
+        memcpy(&value, cpu->v[rn], sizeof(value));
+        if (isnan(value) || value >= 0x1p31f || value < -0x1p31f) {
+            integer = isnan(value) ? 0 : value > 0 ? INT32_MAX : INT32_MIN;
+            cpu->fpsr |= 1; /* Invalid operation */
+        } else {
+            integer = (s32)value;
+            if (truncf(value) != value) cpu->fpsr |= 1u << 4; /* Inexact */
+        }
+        memset(cpu->v[rd], 0, sizeof(cpu->v[rd]));
+        memcpy(cpu->v[rd], &integer, sizeof(integer));
+        return 0;
+    }
     if (conversion == 0x1e300000u || conversion == 0x1e280000u) {
         float value;
         memcpy(&value,cpu->v[rn],4);
@@ -888,11 +1109,22 @@ static int exec_simd(Arm64Cpu *cpu, u32 insn) {
         return 0;
     }
     /* Common fixed-width SIMD operations used by NVN initialization. */
-    if ((insn & 0xfffffc00u) == 0x1e380000u || (insn & 0xfffffc00u) == 0x1e18c000u) {
-        float value; memcpy(&value,cpu->v[rn],4);
-        double x=trunc((double)value * ((insn & 0xfffffc00u)==0x1e18c000u ? 65536.0 : 1.0));
-        s32 result=isnan(x)?0:x>=2147483647.0?INT32_MAX:x<=-2147483648.0?INT32_MIN:(s32)x;
-        if (rd<31) cpu->x[rd]=(u32)result; return 0;
+    bool fixed_fcvtzs = (insn & 0xffff8000u) == 0x1e188000u;
+    if (conversion == 0x1e380000u || fixed_fcvtzs) { /* FCVTZS Wd, Sn{, #fbits} */
+        float value;
+        memcpy(&value,cpu->v[rn],sizeof(value));
+        double scaled = fixed_fcvtzs ? ldexp(value,64-((insn >> 10) & 63)) : value;
+        double rounded = trunc(scaled);
+        s32 result;
+        if (isnan(rounded) || rounded > INT32_MAX || rounded < INT32_MIN) {
+            result = isnan(rounded) ? 0 : rounded > 0 ? INT32_MAX : INT32_MIN;
+            cpu->fpsr |= 1;
+        } else {
+            result = (s32)rounded;
+            if (rounded != scaled) cpu->fpsr |= 1u << 4;
+        }
+        if (rd < 31) cpu->x[rd] = (u32)result;
+        return 0;
     }
     if ((insn & 0xfffffc00u) == 0x1e620000u) {
         double value=(double)(s32)reg_read_zr(cpu,rn);
@@ -1242,6 +1474,81 @@ static void load_store_reg(Arm64Cpu *cpu, u64 va, u32 rt, u32 size, u32 opc) {
 
 static int exec_load_store(Arm64Cpu *cpu, u32 insn) {
     u32 opc = (insn >> 22) & 3;
+
+    /* LD1/ST1 of consecutive registers and interleaved LD2–LD4/ST2–ST4. */
+    if ((insn & 0xbf200000u) == 0x0c000000u) {
+        unsigned count;
+        bool interleaved = false;
+        switch ((insn >> 12) & 15) {
+            case 7: count = 1; break;
+            case 10: count = 2; break;
+            case 6: count = 3; break;
+            case 2: count = 4; break;
+            case 8: count = 2; interleaved = true; break;
+            case 4: count = 3; interleaved = true; break;
+            case 0: count = 4; interleaved = true; break;
+            default: return -1;
+        }
+        bool post = (insn >> 23) & 1;
+        u32 rn = get_rn(insn), rm = get_rm(insn);
+        if (!post && rm != 0) return -1;
+        unsigned bytes = (insn & (1u << 30)) ? 16 : 8;
+        bool load = (insn & (1u << 22)) != 0;
+        u64 base = reg_read(cpu, rn);
+        unsigned element_bytes = 1u << ((insn >> 10) & 3);
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned reg = (get_rd(insn)+i) & 31;
+            if (interleaved) {
+                if (bytes == 8 && element_bytes == 8) return -1;
+                if (load) memset(cpu->v[reg], 0, 16);
+                for (unsigned j = 0; j < bytes; ++j) {
+                    unsigned offset = ((j / element_bytes) * count + i) * element_bytes + j % element_bytes;
+                    u64 addr = xlat(cpu, base+offset);
+                    if (load) cpu->v[reg][j] = mem_read8(&g_bus, addr);
+                    else mem_write8(&g_bus, addr, cpu->v[reg][j]);
+                }
+            } else {
+                simd_transfer(cpu, reg, base + bytes*i, bytes, load);
+            }
+        }
+        if (post) {
+            u64 next = base + (rm == 31 ? bytes*count : cpu->x[rm]);
+            if (rn == 31) cpu->sp = next;
+            else cpu->x[rn] = next;
+        }
+        return 0;
+    }
+
+    /* LD1/ST1 of a single byte, halfword, word or doubleword lane. */
+    if ((insn & 0xbf200000u) == 0x0d000000u) {
+        bool post = (insn >> 23) & 1;
+        u32 rn = get_rn(insn), rm = get_rm(insn);
+        if (!post && rm != 0) return -1;
+        unsigned encoding = (insn >> 10) & 7;
+        unsigned size = (insn >> 14) & 3;
+        if (size == 3 || (size == 1 && (encoding & 1)) ||
+            (size == 2 && (encoding & 2))) return -1;
+        if (size == 2 && (encoding & 1)) {
+            if (encoding & 4) return -1;
+            size = 3;
+        }
+        unsigned bytes = 1u << size;
+        unsigned lane = ((insn >> 27) & 8) | encoding;
+        u8 *element = cpu->v[get_rd(insn)] + (lane & ~(bytes - 1));
+        bool load = (insn & (1u << 22)) != 0;
+        u64 base = reg_read(cpu, rn);
+        for (unsigned i = 0; i < bytes; i++) {
+            u64 addr = xlat(cpu, base+i);
+            if (load) element[i] = mem_read8(&g_bus, addr);
+            else mem_write8(&g_bus, addr, element[i]);
+        }
+        if (post) {
+            u64 next = base + (rm == 31 ? bytes : cpu->x[rm]);
+            if (rn == 31) cpu->sp = next;
+            else cpu->x[rn] = next;
+        }
+        return 0;
+    }
 
     /* SIMD/FP pairs share the integer encoding but address vector registers. */
     if ((insn & 0x3e000000u) == 0x2c000000u) {
@@ -1808,7 +2115,8 @@ int cpu_step_instruction(Arm64Cpu *cpu, u32 insn) {
      */
 
     /* SIMD instructions must be decoded before the overlapping integer classes. */
-    if (exec_simd(cpu, insn) == 0) {
+    /* Every SIMD/FP encoding (data processing and V-bit loads/stores) has bits 27:26 = 11. */
+    if (((insn >> 26) & 3) == 3 && exec_simd(cpu, insn) == 0) {
         result = 0;
     }
     /* System / Exception first (high priority) */
